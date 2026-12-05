@@ -8,7 +8,7 @@ configuration:
   pingTimeout: 15s # HTTP/2 health-check ping response timeout; 0s uses the transport default
   amfName: AMF # the name of this AMF
   ngapIpList:  # the IP list of N2 interfaces on this AMF
-    - 127.0.0.18
+    - 10.0.1.1
   ngapPort: 38412 # the SCTP port listened by NGAP
 
   # Service-based Interface (SBI) Configuration

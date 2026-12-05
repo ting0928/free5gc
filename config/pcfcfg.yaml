@@ -36,6 +36,16 @@ configuration:
     name: free5gc                  # name of the mongodb
     url: mongodb://localhost:27017 # a valid URL of the mongodb
   locality: area1 # Name of the location where a set of AMF, SMF, PCF and UPFs are located
+  usageMonitoring: # policy applied with usage monitoring control (TS 29.512 clause 4.2.6.5.3)
+    throttlingRules: # Session-AMBR once the remaining allowed usage is down to remainingPercent of the usage limit
+      - remainingPercent: 50
+        sessionAmbr:
+          uplink: 10 Mbps
+          downlink: 10 Mbps
+      - remainingPercent: 0 # allowed usage exhausted
+        sessionAmbr:
+          uplink: 1 Mbps
+          downlink: 1 Mbps
 
 logger: # log output setting
   enable: true # true or false

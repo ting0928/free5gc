@@ -15,16 +15,19 @@
 	url = https://github.com/free5gc/nssf.git
 [submodule "pcf"]
 	path = NFs/pcf
-	url = https://github.com/free5gc/pcf.git
+	url = https://github.com/ting0928/pcf.git
+	branch = feat/umc
 [submodule "smf"]
 	path = NFs/smf
-	url = https://github.com/free5gc/smf.git
+	url = https://github.com/ting0928/smf.git
+	branch = feat/umc
 [submodule "udm"]
 	path = NFs/udm
 	url = https://github.com/free5gc/udm.git
 [submodule "udr"]
 	path = NFs/udr
-	url = https://github.com/free5gc/udr.git
+	url = https://github.com/ting0928/udr.git
+	branch = feat/umc
 [submodule "upf"]
 	path = NFs/upf
 	url = https://github.com/free5gc/go-upf.git
