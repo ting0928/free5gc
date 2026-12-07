@@ -1,0 +1,1647 @@
+diff --git a/internal/context/datapath.go b/internal/context/datapath.go
+index 23204fadd96e8349ce8ba7c187df9d64159124e7..86e0312cbd38812bdeefd499678ea440680dfa45 100644
+--- a/internal/context/datapath.go
++++ b/internal/context/datapath.go
+@@ -619,42 +619,10 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(
+ 		logger.PduSessLog.Warn("No Create URR")
+ 	}
+ 
+-	sessionRule := smContext.SelectedSessionRule()
+-
+ 	// Activate PDR
+ 	for curDataPathNode := firstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
+-		var ambrQER *QER
+-		currentUUID := curDataPathNode.UPF.uuid
+-		if _, okCurrentId := smContext.AMBRQerMap[currentUUID]; !okCurrentId {
+-			if newQER, err := curDataPathNode.UPF.AddQER(); err != nil {
+-				logger.PduSessLog.Errorln("new QER failed")
+-				return err
+-			} else {
+-				var bitRateKbpsULMBR uint64
+-				var bitRateKbpsDLMBR uint64
+-				var bitRateConvertErr error
+-				bitRateKbpsULMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink)
+-				if bitRateConvertErr != nil {
+-					logger.PduSessLog.Errorln("Cannot get the unit of ULMBR, please check the settings in web console")
+-					return bitRateConvertErr
+-				}
+-				bitRateKbpsDLMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink)
+-				if bitRateConvertErr != nil {
+-					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
+-					return bitRateConvertErr
+-				}
+-				// Session-AMBR is shared across non-GBR flows; it does not select a QFI.
+-				newQER.GateStatus = &pfcptype.GateStatus{
+-					ULGate: pfcptype.GateOpen,
+-					DLGate: pfcptype.GateOpen,
+-				}
+-				newQER.MBR = &pfcptype.MBR{
+-					ULMBR: bitRateKbpsULMBR,
+-					DLMBR: bitRateKbpsDLMBR,
+-				}
+-				ambrQER = newQER
+-			}
+-			smContext.AMBRQerMap[currentUUID] = ambrQER.QERID
++		if err := smContext.ensureSessionAMBRQER(curDataPathNode.UPF); err != nil {
++			return err
+ 		}
+ 
+ 		logger.CtxLog.Traceln("Calculate ", curDataPathNode.UPF.PFCPAddr().String())
+@@ -908,42 +876,10 @@ func (dataPath *DataPath) ActivateDcTunnelAndPDR(
+ 		logger.PduSessLog.Warn("No Create URR")
+ 	}
+ 
+-	sessionRule := smContext.SelectedSessionRule()
+-
+ 	// Activate PDR
+ 	for curDataPathNode := firstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
+-		var ambrQER *QER
+-		currentUUID := curDataPathNode.UPF.uuid
+-		if _, okCurrentId := smContext.AMBRQerMap[currentUUID]; !okCurrentId {
+-			if newQER, err := curDataPathNode.UPF.AddQER(); err != nil {
+-				logger.PduSessLog.Errorln("new QER failed")
+-				return err
+-			} else {
+-				var bitRateKbpsULMBR uint64
+-				var bitRateKbpsDLMBR uint64
+-				var bitRateConvertErr error
+-				bitRateKbpsULMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink)
+-				if bitRateConvertErr != nil {
+-					logger.PduSessLog.Errorln("Cannot get the unit of ULMBR, please check the settings in web console")
+-					return bitRateConvertErr
+-				}
+-				bitRateKbpsDLMBR, bitRateConvertErr = util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink)
+-				if bitRateConvertErr != nil {
+-					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
+-					return bitRateConvertErr
+-				}
+-				// Session-AMBR is shared across non-GBR flows; it does not select a QFI.
+-				newQER.GateStatus = &pfcptype.GateStatus{
+-					ULGate: pfcptype.GateOpen,
+-					DLGate: pfcptype.GateOpen,
+-				}
+-				newQER.MBR = &pfcptype.MBR{
+-					ULMBR: bitRateKbpsULMBR,
+-					DLMBR: bitRateKbpsDLMBR,
+-				}
+-				ambrQER = newQER
+-			}
+-			smContext.AMBRQerMap[currentUUID] = ambrQER.QERID
++		if err := smContext.ensureSessionAMBRQER(curDataPathNode.UPF); err != nil {
++			return err
+ 		}
+ 
+ 		logger.CtxLog.Traceln("Calculate ", curDataPathNode.UPF.PFCPAddr().String())
+@@ -1492,3 +1428,21 @@ func isGBRFlow(qos *models.Pcf_SMPolCtrl_QosData) bool {
+ 	_, ok := standardGbr5QIs[qos.Var5qi]
+ 	return ok
+ }
++
++func (c *SMContext) ensureSessionAMBRQER(upf *UPF) error {
++	if _, ok := c.AMBRQerMap[upf.uuid]; ok {
++		return nil
++	}
++	rates, err := selectedSessionAMBRRates(c)
++	if err != nil {
++		return err
++	}
++	qer, err := upf.AddQER()
++	if err != nil {
++		return err
++	}
++	qer.GateStatus = &pfcptype.GateStatus{ULGate: pfcptype.GateOpen, DLGate: pfcptype.GateOpen}
++	qer.MBR = &pfcptype.MBR{ULMBR: uint64(rates.uplink.bps / 1000), DLMBR: uint64(rates.downlink.bps / 1000)}
++	c.AMBRQerMap[upf.uuid] = qer.QERID
++	return nil
++}
+diff --git a/internal/context/gsm_build.go b/internal/context/gsm_build.go
+index 1e747d21f988c80a0f60e2d0b96a7722bcf43438..b737de563ccd5ba79207065fe22f8d4ecc687e0f 100644
+--- a/internal/context/gsm_build.go
++++ b/internal/context/gsm_build.go
+@@ -32,10 +32,14 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
+ 		accept.AlwaysonPDUSessInd = &nasie.AlwaysonPDUSessInd{APSI: false}
+ 	}
+ 
+-	sessAMBR := new(nasie.SessAMBR)
+-	if err := sessAMBR.Set(sessRule.AuthSessAmbr.Uplink, sessRule.AuthSessAmbr.Downlink); err != nil {
++	rates, err := selectedSessionAMBRRates(smContext)
++	if err != nil {
+ 		return nil, err
+ 	}
++	sessAMBR := &nasie.SessAMBR{
++		UnitUplink: rates.uplink.unit, ValueUplink: rates.uplink.value,
++		UnitDownlink: rates.downlink.unit, ValueDownlink: rates.downlink.value,
++	}
+ 	accept.SessAMBR = sessAMBR
+ 
+ 	qosRules := []nasie.QosRule{
+diff --git a/internal/context/gsm_build_internal_test.go b/internal/context/gsm_build_internal_test.go
+index ea638d8c54c9016096e97c6b5b9345132d735e53..e7987ebadf43fb63608ed7b5c75c0dd717832dbe 100644
+--- a/internal/context/gsm_build_internal_test.go
++++ b/internal/context/gsm_build_internal_test.go
+@@ -278,6 +278,45 @@ func TestGoldenBuildGSMPDUSessionEstablishmentAccept(t *testing.T) {
+ 	}
+ }
+ 
++func TestBuildGSMPDUSessionEstablishmentAcceptExactSessionAMBR(t *testing.T) {
++	for _, tc := range []struct {
++		name        string
++		uplink      string
++		downlink    string
++		wantULUnit  nasie.BitRateType
++		wantULValue uint16
++		wantDLUnit  nasie.BitRateType
++		wantDLValue uint16
++	}{
++		{
++			name: "fractional tiers", uplink: "0.125 Mbps", downlink: "1.5 Mbps",
++			wantULUnit: nasie.Rate_1Kbps, wantULValue: 125,
++			wantDLUnit: nasie.Rate_1Kbps, wantDLValue: 1500,
++		},
++		{
++			name: "existing zero rate", uplink: "0 bps", downlink: "1 Mbps",
++			wantULUnit: nasie.Rate_1Kbps, wantULValue: 0,
++			wantDLUnit: nasie.Rate_1Mbps, wantDLValue: 1,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			smContext := newGSMTestContext()
++			smContext.SelectedSessionRule().AuthSessAmbr.Uplink = tc.uplink
++			smContext.SelectedSessionRule().AuthSessAmbr.Downlink = tc.downlink
++			encoded, err := BuildGSMPDUSessionEstablishmentAccept(smContext)
++			require.NoError(t, err)
++			decoded, err := message.ParseGSM(encoded)
++			require.NoError(t, err)
++			accept, ok := decoded.(*message.PDUSessEstAccept)
++			require.True(t, ok)
++			require.Equal(t, tc.wantULUnit, accept.SessAMBR.UnitUplink)
++			require.Equal(t, tc.wantULValue, accept.SessAMBR.ValueUplink)
++			require.Equal(t, tc.wantDLUnit, accept.SessAMBR.UnitDownlink)
++			require.Equal(t, tc.wantDLValue, accept.SessAMBR.ValueDownlink)
++		})
++	}
++}
++
+ func TestGoldenBuildGSMPDUSessionEstablishmentReject(t *testing.T) {
+ 	smContext := newGSMTestContext()
+ 
+diff --git a/internal/context/ngap_build.go b/internal/context/ngap_build.go
+index 58be08903eafa7ae3eef67d8ec8b4358e6770f67..9df0c30a50be3f302bafa4e2b2a0b84a27eeb327 100644
+--- a/internal/context/ngap_build.go
++++ b/internal/context/ngap_build.go
+@@ -5,8 +5,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"net"
+-	"strconv"
+-	"strings"
+ 
+ 	"github.com/free5gc/ngap/aper"
+ 	ngapie "github.com/free5gc/ngap/ie"
+@@ -16,33 +14,6 @@ import (
+ 
+ const DefaultNonGBR5QI = 9
+ 
+-// ueAmbrToInt64 replaces the removed ngapConvert.UEAmbrToInt64 helper and
+-// keeps its exact conversion behavior.
+-func ueAmbrToInt64(modelAmbr string) int64 {
+-	tok := strings.Split(modelAmbr, " ")
+-	ambr, err := strconv.ParseFloat(tok[0], 64)
+-	if err != nil {
+-		logger.CtxLog.Warnf("Parse AMBR failed %+v", err)
+-		return 0
+-	}
+-	var unit float64
+-	switch tok[1] {
+-	case "bps":
+-		unit = 1.0
+-	case "Kbps":
+-		unit = 1000.0
+-	case "Mbps":
+-		unit = 1000000.0
+-	case "Gbps":
+-		unit = 1000000000.0
+-	case "Tbps":
+-		unit = 1000000000000.0
+-	default:
+-		unit = 1.0
+-	}
+-	return int64(ambr * unit)
+-}
+-
+ // ipv4AddressToNgap replaces the IPv4 branch of the removed
+ // ngapConvert.IPAddressToNgap helper.
+ func ipv4AddressToNgap(ipv4Addr string) *ngapie.TransportLayerAddress {
+@@ -154,6 +125,10 @@ func buildSecurityIndication(ctx *SMContext) *ngapie.SecurityIndication {
+ }
+ 
+ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error) {
++	rates, err := selectedSessionAMBRRates(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	ANUPF := ctx.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
+ 	UpNode := ANUPF.UPF
+ 	teidOctForSplitPDUSession := make([]byte, 4)
+@@ -171,10 +146,10 @@ func BuildPDUSessionResourceSetupRequestTransfer(ctx *SMContext) ([]byte, error)
+ 	ieList = append(ieList, ngapie.PDUSessionResourceSetupRequestTransferIEs{
+ 		PDUSessionAggregateMaximumBitRate: &ngapie.PDUSessionAggregateMaximumBitRate{
+ 			PDUSessionAggregateMaximumBitRateDL: &ngapie.BitRate{
+-				Value: ueAmbrToInt64(sessRule.AuthSessAmbr.Downlink),
++				Value: rates.downlink.bps,
+ 			},
+ 			PDUSessionAggregateMaximumBitRateUL: &ngapie.BitRate{
+-				Value: ueAmbrToInt64(sessRule.AuthSessAmbr.Uplink),
++				Value: rates.uplink.bps,
+ 			},
+ 		},
+ 	})
+diff --git a/internal/context/ngap_build_internal_test.go b/internal/context/ngap_build_internal_test.go
+index 3dcc804c74fb522456ab5bb6c9cc06d82b27b421..137da370e2f1c31c79d0bc8b3495590574166fee 100644
+--- a/internal/context/ngap_build_internal_test.go
++++ b/internal/context/ngap_build_internal_test.go
+@@ -318,6 +318,42 @@ func TestGoldenBuildPDUSessionResourceSetupRequestTransfer(t *testing.T) {
+ 	}
+ }
+ 
++func TestBuildPDUSessionResourceSetupRequestTransferExactSessionAMBR(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		uplink   string
++		downlink string
++		wantUL   int64
++		wantDL   int64
++	}{
++		{name: "fractional tiers", uplink: "0.125 Mbps", downlink: "1.5 Mbps", wantUL: 125000, wantDL: 1500000},
++		{name: "existing zero rate", uplink: "0 bps", downlink: "1 Mbps", wantUL: 0, wantDL: 1000000},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			smContext := newGSMTestContext()
++			smContext.Tunnel = newTestUPTunnel()
++			smContext.LocalULTeid = 0x101
++			smContext.LocalULTeidForSplitPDUSession = 0x102
++			smContext.SelectedSessionRule().AuthSessAmbr.Uplink = tc.uplink
++			smContext.SelectedSessionRule().AuthSessAmbr.Downlink = tc.downlink
++			encoded, err := BuildPDUSessionResourceSetupRequestTransfer(smContext)
++			require.NoError(t, err)
++			var transfer ngapie.PDUSessionResourceSetupRequestTransfer
++			require.NoError(t, ngapie.UnmarshalBinary(encoded, &transfer))
++			var ambr *ngapie.PDUSessionAggregateMaximumBitRate
++			for _, ie := range transfer.ProtocolIEs.List {
++				if ie.PDUSessionAggregateMaximumBitRate != nil {
++					ambr = ie.PDUSessionAggregateMaximumBitRate
++					break
++				}
++			}
++			require.NotNil(t, ambr)
++			require.Equal(t, tc.wantUL, ambr.PDUSessionAggregateMaximumBitRateUL.Value)
++			require.Equal(t, tc.wantDL, ambr.PDUSessionAggregateMaximumBitRateDL.Value)
++		})
++	}
++}
++
+ func TestGoldenBuildPathSwitchRequestAcknowledgeTransfer(t *testing.T) {
+ 	newAckContext := func(sameAsLocalStored bool) func() *SMContext {
+ 		return func() *SMContext {
+diff --git a/internal/context/session_ambr.go b/internal/context/session_ambr.go
+index 4ee248ae5998743a8f9d4d204759363157ca33e4..4dcffed9e5e15216610caf4cc41e7adaced3196b 100644
+--- a/internal/context/session_ambr.go
++++ b/internal/context/session_ambr.go
+@@ -1,12 +1,79 @@
+ package context
+ 
+ import (
+-	"fmt"
++	"math"
++	"strconv"
++	"strings"
+ 
+ 	"github.com/free5gc/smf/internal/pfcp/pfcptype"
+-	"github.com/free5gc/smf/internal/util"
+ )
+ 
++// legacySessionAMBRKbps mirrors the old UPF QER conversion for an already
++// installed rate. It is only used to recognize an unchanged legacy value that
++// cannot be represented exactly on N1 and N2.
++func legacySessionAMBRKbps(rate string) (uint64, bool) {
++	fields := strings.Fields(rate)
++	if len(fields) != 2 {
++		return 0, false
++	}
++	digit, err := strconv.ParseFloat(fields[0], 64)
++	if err != nil || digit < 0 || math.IsNaN(digit) || math.IsInf(digit, 0) ||
++		digit > float64(^uint64(0)) {
++		return 0, false
++	}
++	value := uint64(digit)
++	switch fields[1] {
++	case "bps":
++		return value / 1000, true
++	case "Kbps":
++		return value, true
++	case "Mbps":
++		if value > ^uint64(0)/1000 {
++			return 0, false
++		}
++		return value * 1000, true
++	case "Gbps":
++		if value > ^uint64(0)/1000000 {
++			return 0, false
++		}
++		return value * 1000000, true
++	case "Tbps":
++		if value > ^uint64(0)/1000000000 {
++			return 0, false
++		}
++		return value * 1000000000, true
++	default:
++		return 0, false
++	}
++}
++
++func unchangedLegacySessionAMBR(c *SMContext, uplink, downlink string) bool {
++	ul, ulOK := legacySessionAMBRKbps(uplink)
++	dl, dlOK := legacySessionAMBRKbps(downlink)
++	if !ulOK || !dlOK || c == nil || c.Tunnel == nil {
++		return false
++	}
++	found := false
++	for _, dataPath := range c.Tunnel.DataPathPool {
++		if dataPath == nil || !dataPath.Activated {
++			continue
++		}
++		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
++			qerID, ok := c.AMBRQerMap[node.UPF.GetUUID()]
++			if !ok {
++				continue
++			}
++			qer := node.UPF.GetQERById(qerID)
++			if qer == nil || qer.MBR == nil ||
++				qer.MBR.ULMBR != ul || qer.MBR.DLMBR != dl {
++				return false
++			}
++			found = true
++		}
++	}
++	return found
++}
++
+ // ApplySessionAmbr enforces on the UPFs the authorized Session-AMBR of the selected session rule,
+ // e.g. after the PCF changed it (TS 29.512 clause 4.2.6.3, TS 23.502 clause 4.3.3.2): the MBR of
+ // the Session-AMBR QER of each UPF of the PDU session is updated, to be sent in an Update QER of
+@@ -17,14 +84,14 @@ func (c *SMContext) ApplySessionAmbr() (bool, error) {
+ 	if sessionRule == nil || sessionRule.Pcf_SMPolCtrl_SessionRule == nil || sessionRule.AuthSessAmbr == nil {
+ 		return false, nil
+ 	}
+-	ul, err := util.BitRateTokbps(sessionRule.AuthSessAmbr.Uplink)
++	rates, err := selectedSessionAMBRRates(c)
+ 	if err != nil {
+-		return false, fmt.Errorf("session-AMBR uplink %q: %w", sessionRule.AuthSessAmbr.Uplink, err)
+-	}
+-	dl, err := util.BitRateTokbps(sessionRule.AuthSessAmbr.Downlink)
+-	if err != nil {
+-		return false, fmt.Errorf("session-AMBR downlink %q: %w", sessionRule.AuthSessAmbr.Downlink, err)
++		if unchangedLegacySessionAMBR(c, sessionRule.AuthSessAmbr.Uplink, sessionRule.AuthSessAmbr.Downlink) {
++			return false, nil
++		}
++		return false, err
+ 	}
++	ul, dl := uint64(rates.uplink.bps/1000), uint64(rates.downlink.bps/1000)
+ 
+ 	changed := false
+ 	updated := make(map[*QER]bool)
+diff --git a/internal/context/session_ambr_test.go b/internal/context/session_ambr_test.go
+index 0cfcb9d72399cfd51be4d8f07d15911b6518e604..a7bc3cf9c640d56a19efd96f2bcd95398d9aa0b7 100644
+--- a/internal/context/session_ambr_test.go
++++ b/internal/context/session_ambr_test.go
+@@ -82,3 +82,38 @@ func TestApplySessionAmbr(t *testing.T) {
+ 		require.Error(t, err)
+ 	})
+ }
++
++func TestApplySessionAmbrUsesExactFractionalRatesForFreshAndModifiedPaths(t *testing.T) {
++	sm := newTIPolicyContext(t)
++	sm.SelectedSessionRule().AuthSessAmbr.Uplink = "0.125 Mbps"
++	sm.SelectedSessionRule().AuthSessAmbr.Downlink = "1.5 Mbps"
++	installDefault(t, sm)
++	qers := sessionAmbrQERs(t, sm)
++	for _, qer := range qers {
++		require.Equal(t, uint64(125), qer.MBR.ULMBR)
++		require.Equal(t, uint64(1500), qer.MBR.DLMBR)
++	}
++
++	sm.SelectedSessionRule().AuthSessAmbr.Uplink = "1.5 Mbps"
++	sm.SelectedSessionRule().AuthSessAmbr.Downlink = "0.125 Mbps"
++	changed, err := sm.ApplySessionAmbr()
++	require.NoError(t, err)
++	require.True(t, changed)
++	for _, qer := range qers {
++		require.Equal(t, uint64(1500), qer.MBR.ULMBR)
++		require.Equal(t, uint64(125), qer.MBR.DLMBR)
++	}
++}
++
++func TestApplySessionAmbrIgnoresUnchangedLegacyUnrepresentableRate(t *testing.T) {
++	sm := newTIPolicyContext(t)
++	sm.SelectedSessionRule().AuthSessAmbr.Uplink = "125 Kbps"
++	sm.SelectedSessionRule().AuthSessAmbr.Downlink = "125 Kbps"
++	installDefault(t, sm)
++	sm.SelectedSessionRule().AuthSessAmbr.Uplink = "125001 bps"
++	sm.SelectedSessionRule().AuthSessAmbr.Downlink = "125001 bps"
++
++	changed, err := sm.ApplySessionAmbr()
++	require.NoError(t, err)
++	require.False(t, changed)
++}
+diff --git a/internal/context/sm_context.go b/internal/context/sm_context.go
+index 573f321edc289337fea6e54eca6724f72ff47f08..4ac2d26d4013f43c5b479641f0b5b646088b8064 100644
+--- a/internal/context/sm_context.go
++++ b/internal/context/sm_context.go
+@@ -202,6 +202,7 @@ type SMContext struct {
+ 	qosDataToQFI            map[string]uint8
+ 	PacketFilterIDToNASPFID map[string]uint8
+ 	AMBRQerMap              map[uuid.UUID]uint32
++	SessionAMBRPendingN4    bool
+ 	QerUpfMap               map[string]uint32
+ 	AdditionalQosFlows      map[uint8]*QoSFlow // Key: qfi
+ 	// QoS flows the AN failed to set up or modify, not yet reported to the PCF
+diff --git a/internal/context/sm_context_policy.go b/internal/context/sm_context_policy.go
+index a8cbd7f73123fa51aace32960dda10eda1f4d86b..2d0a4a907ed253c7534b6647fd128bc86953e4be 100644
+--- a/internal/context/sm_context_policy.go
++++ b/internal/context/sm_context_policy.go
+@@ -25,6 +25,20 @@ func (c *SMContext) ApplySessionRules(
+ 	if decision == nil {
+ 		return fmt.Errorf("SmPolicyDecision is nil")
+ 	}
++	for id, r := range decision.SessRules {
++		if r == nil || r.AuthSessAmbr == nil {
++			continue
++		}
++		if current := c.SessionRules[id]; current != nil &&
++			current.AuthSessAmbr != nil &&
++			current.AuthSessAmbr.Uplink == r.AuthSessAmbr.Uplink &&
++			current.AuthSessAmbr.Downlink == r.AuthSessAmbr.Downlink {
++			continue
++		}
++		if err := validateSessionAMBR(r.AuthSessAmbr); err != nil {
++			return fmt.Errorf("session rule %q Session-AMBR: %w", id, err)
++		}
++	}
+ 
+ 	for id, r := range decision.SessRules {
+ 		if r == nil {
+diff --git a/internal/context/sm_context_policy_test.go b/internal/context/sm_context_policy_test.go
+index 7a1b899a9928957886a0c2c2c5817ff45f641b89..e458f0313a603ba0b8fadd0654779c856322327f 100644
+--- a/internal/context/sm_context_policy_test.go
++++ b/internal/context/sm_context_policy_test.go
+@@ -345,6 +345,55 @@ func TestApplySessionRules(t *testing.T) {
+ 	}
+ }
+ 
++func TestApplySessionRulesValidatesChangedSessionAMBRBeforeMutation(t *testing.T) {
++	initConfig()
++	sm := smf_context.NewSMContext("imsi-208930000000099", 10)
++	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
++	sm.SessionRules = map[string]*smf_context.SessionRule{
++		"session": smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{
++			SessRuleId:   "session",
++			AuthSessAmbr: &models.Ambr{Uplink: "1 Mbps", Downlink: "1 Mbps"},
++		}),
++	}
++	sm.SelectedSessionRuleID = "session"
++	before := sm.SessionRules["session"]
++	err := sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
++		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{
++			"session": {
++				SessRuleId:   "session",
++				AuthSessAmbr: &models.Ambr{Uplink: "125001 bps", Downlink: "1 Mbps"},
++			},
++		},
++	})
++	require.Error(t, err)
++	require.Same(t, before, sm.SessionRules["session"])
++	require.Equal(t, "1 Mbps", sm.SessionRules["session"].AuthSessAmbr.Uplink)
++}
++
++func TestApplySessionRulesPreservesUnchangedLegacySessionAMBR(t *testing.T) {
++	legacy := &models.Ambr{Uplink: "125001 bps", Downlink: "1 Mbps"}
++	initConfig()
++	sm := smf_context.NewSMContext("imsi-208930000000100", 10)
++	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
++	sm.SessionRules = map[string]*smf_context.SessionRule{
++		"session": smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{
++			SessRuleId:   "session",
++			AuthSessAmbr: legacy,
++		}),
++	}
++	sm.SelectedSessionRuleID = "session"
++	err := sm.ApplySessionRules(&models.Pcf_SMPolCtrl_SmPolicyDecision{
++		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{
++			"session": {
++				SessRuleId:   "session",
++				AuthSessAmbr: &models.Ambr{Uplink: "125001 bps", Downlink: "1 Mbps"},
++			},
++		},
++	})
++	require.NoError(t, err)
++	require.Equal(t, legacy.Uplink, sm.SessionRules["session"].AuthSessAmbr.Uplink)
++}
++
+ func TestApplyPccRules(t *testing.T) {
+ 	testCases := []struct {
+ 		name             string
+diff --git a/internal/context/usage_monitoring.go b/internal/context/usage_monitoring.go
+index f23d2872d14f68957970feb158233466e95d3c9a..a3b288cab9b8bc6c3ec68d6d77e25bbd5fa73116 100644
+--- a/internal/context/usage_monitoring.go
++++ b/internal/context/usage_monitoring.go
+@@ -98,8 +98,15 @@ func (c *SMContext) ApplyUsageMonitoring(decision *models.Pcf_SMPolCtrl_SmPolicy
+ 		}
+ 		return
+ 	}
++	if umData.TimeThreshold > 0 {
++		// The pinned gtp5g kernel has no TIMTH trigger, Time Threshold netlink
++		// attribute, or duration measurement in usage reports. Never turn this
++		// model field into a stand-in timer or advertise time support.
++		c.Log.Warnf("UMC: TimeThreshold %d seconds for usage monitoring data [%s] is unsupported by gtp5g; ignoring it",
++			umData.TimeThreshold, umID)
++	}
+ 	if umData.VolumeThreshold <= 0 {
+-		// Only the total volume threshold is supported (no UL/DL-only or time thresholds).
++		// Only the total volume threshold is supported (no UL/DL-only threshold).
+ 		c.Log.Warnf("UMC: usage monitoring data [%s] has no total volume threshold", umID)
+ 		return
+ 	}
+diff --git a/internal/context/usage_monitoring_test.go b/internal/context/usage_monitoring_test.go
+index 1a1d76266d99fdd2633be9cb1572c391bfca808a..9abd47ff8574d83057121d3055ddfb28bdb5f001 100644
+--- a/internal/context/usage_monitoring_test.go
++++ b/internal/context/usage_monitoring_test.go
+@@ -17,6 +17,14 @@ func umDecision(umID string, threshold int64) *models.Pcf_SMPolCtrl_SmPolicyDeci
+ 	}
+ }
+ 
++func umTimeDecision(umID string, threshold int32) *models.Pcf_SMPolCtrl_SmPolicyDecision {
++	return &models.Pcf_SMPolCtrl_SmPolicyDecision{
++		UmDecs: map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{
++			umID: {UmId: umID, TimeThreshold: threshold},
++		},
++	}
++}
++
+ // monitoringUrrs returns, for each anchor PDR of the activated data paths, the monitoring URRs
+ // attached to it, and whether at least one anchor PDR was seen.
+ func monitoringUrrs(t *testing.T, sm *smf_context.SMContext) (map[*smf_context.PDR][]*smf_context.URR, bool) {
+@@ -145,4 +153,13 @@ func TestApplyUsageMonitoring(t *testing.T) {
+ 			require.Empty(t, urrs)
+ 		}
+ 	})
++	t.Run("time threshold unsupported by gtp5g", func(t *testing.T) {
++		sm := newContext(t, "3F", "um1")
++		sm.ApplyUsageMonitoring(umTimeDecision("um1", 60))
++		pdrs, _ := monitoringUrrs(t, sm)
++		for _, urrs := range pdrs {
++			require.Empty(t, urrs)
++		}
++	})
++
+ }
+diff --git a/internal/sbi/processor/datapath.go b/internal/sbi/processor/datapath.go
+index 1f3bdcdc63292a2362be2fa09e027f0e5a96671f..350ca4922970a9423312235adea3d65fd6df894f 100644
+--- a/internal/sbi/processor/datapath.go
++++ b/internal/sbi/processor/datapath.go
+@@ -53,13 +53,13 @@ type SendPfcpResult struct {
+ 	Err    error
+ }
+ 
+-// ActivateUPFSession send all datapaths to UPFs and send result to UE
+-// It returns after all PFCP response have been returned or timed out,
+-// and before sending N1N2MessageTransfer request if it is needed.
++// ActivateUPFSession sends all datapaths to UPFs and sends the result to the UE.
++// It returns after all PFCP responses have been returned or timed out, and before
++// sending an N1N2MessageTransfer request if it is needed.
+ func (p *Processor) ActivateUPFSession(
+ 	smContext *smf_context.SMContext,
+ 	notifyUeHander func(*smf_context.SMContext, bool),
+-) {
++) bool {
+ 	smContext.Log.Traceln("In ActivateUPFSession")
+ 
+ 	pfcpPool := make(map[string]*PFCPState)
+@@ -129,6 +129,7 @@ func (p *Processor) ActivateUPFSession(
+ 	if notifyUeHander != nil {
+ 		notifyUeHander(smContext, success)
+ 	}
++	return success
+ }
+ 
+ // sendInRounds sends the request of each UPF of states with send, in rounds of
+@@ -549,6 +550,24 @@ func (p *Processor) sendSessionModificationRequest(
+ 	if sessionContext == nil {
+ 		return nil, fmt.Errorf("PFCP session context for UPF %s does not exist", nodeIPString)
+ 	}
++	var pendingAMBR *smf_context.QER
++	var pendingState smf_context.RuleState
++	if id, found := smContext.AMBRQerMap[state.upf.GetUUID()]; found {
++		for _, qer := range state.qerList {
++			if qer != nil && qer.QERID == id && (qer.State == smf_context.RULE_UPDATE || qer.State == smf_context.RULE_INITIAL) {
++				pendingAMBR, pendingState = qer, qer.State
++				break
++			}
++		}
++	}
++	if pendingAMBR != nil {
++		defer func() {
++			// The encoder consumes the dirty flag before the UPF has accepted the change.
++			if pendingAMBR != nil {
++				pendingAMBR.State = pendingState
++			}
++		}()
++	}
+ 	request, err := pfcp_message.BuildSessionModificationRequest(
+ 		nodeIPString, state.upf.UUID(), smContext,
+ 		state.pdrList, state.farList, state.barList, state.qerList, state.urrList,
+@@ -573,6 +592,7 @@ func (p *Processor) sendSessionModificationRequest(
+ 	}
+ 	if response.Cause != nil {
+ 		if cause, causeErr := response.Cause.Cause(); causeErr == nil && cause == ie.CauseRequestAccepted {
++			pendingAMBR = nil
+ 			if err = applyCreatedPDRs(response.CreatedPDR, request.CreatePDR, sessionContext, state.pdrList); err != nil {
+ 				return nil, err
+ 			}
+@@ -929,6 +949,7 @@ func addPathRules(
+ }
+ 
+ func (p *Processor) ReleaseTunnel(smContext *smf_context.SMContext) []SendPfcpResult {
++	p.cancelSessionAMBR(smContext.Ref)
+ 	resChan := make(chan SendPfcpResult)
+ 
+ 	deletedPfcpNode := make(map[string]bool)
+diff --git a/internal/sbi/processor/notifier.go b/internal/sbi/processor/notifier.go
+index f091ca6cc19e4328c8bffcdfc8576c20a34e9fb2..df7dbf9cba5c32bc51ffe1a74fa64f25d2166199 100644
+--- a/internal/sbi/processor/notifier.go
++++ b/internal/sbi/processor/notifier.go
+@@ -135,10 +135,16 @@ func (p *Processor) enforceSmPolicyDecision(
+ 	smContext *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
+ ) error {
+ 	smContext.CheckState(smf_context.Active)
+-	// Wait till the state becomes Active again
+-	// TODO: implement waiting in concurrent architecture
+-
++	if decision == nil {
++		return fmt.Errorf("SM policy notification has no decision")
++	}
++	prior := smContext.State()
+ 	smContext.SetState(smf_context.ModificationPending)
++	defer func() {
++		if smContext.State() == smf_context.ModificationPending {
++			smContext.SetState(prior)
++		}
++	}()
+ 	smContext.RecordSmPolicyDecision(decision)
+ 
+ 	// Update SessionRule from decision
+@@ -154,13 +160,21 @@ func (p *Processor) enforceSmPolicyDecision(
+ 	smContext.ApplyUsageMonitoring(decision)
+ 
+ 	// Changed Session-AMBR (TS 29.512 clause 4.2.6.3): Update QER on the UPFs (TS 29.244).
+-	if _, err := smContext.ApplySessionAmbr(); err != nil {
++	ambrChanged, err := smContext.ApplySessionAmbr()
++	if err != nil {
+ 		return err
+ 	}
+ 
+ 	smContext.SendUpPathChgNotification("EARLY", SendUpPathChgEventExposureNotification)
+ 
+-	p.ActivateUPFSession(smContext, nil)
++	smContext.SessionAMBRPendingN4 = smContext.SessionAMBRPendingN4 || ambrChanged
++	if accepted := p.ActivateUPFSession(smContext, nil); smContext.SessionAMBRPendingN4 {
++		if !accepted {
++			return fmt.Errorf("UPF did not accept the Session-AMBR modification")
++		}
++		smContext.SessionAMBRPendingN4 = false
++		p.queueSessionAMBRModification(smContext)
++	}
+ 
+ 	smContext.SendUpPathChgNotification("LATE", SendUpPathChgEventExposureNotification)
+ 
+diff --git a/internal/sbi/processor/pdu_session.go b/internal/sbi/processor/pdu_session.go
+index f860fa1dbdc6696199564ac6c54831a83d528b5f..68e7cdefb40a192254423975a829af06dd02062f 100644
+--- a/internal/sbi/processor/pdu_session.go
++++ b/internal/sbi/processor/pdu_session.go
+@@ -579,7 +579,15 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+ 			return
+ 		case *message.PDUSessModComplete:
++			if m.PDUSessionID() == uint8(smContext.PDUSessionID) && m.ProcedureTransactionID() == 0 &&
++				p.acknowledgeSessionAMBR(smContext.Ref, true, false, false) {
++				break
++			}
+ 			smContext.StopT3591()
++		case *message.PDUSessModCmdRej:
++			if m.PDUSessionID() == uint8(smContext.PDUSessionID) && m.ProcedureTransactionID() == 0 {
++				p.acknowledgeSessionAMBR(smContext.Ref, false, false, true)
++			}
+ 		case *message.PDUSessModRej:
+ 			smContext.StopT3591()
+ 		}
+@@ -809,8 +817,10 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 			HandlePDUSessionResourceModifyResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
+ 			smContext.Log.Errorf("Handle PDUSessionResourceModifyResponseTransfer failed: %+v", err)
+ 		}
++		p.acknowledgeSessionAMBR(smContext.Ref, false, err == nil, err != nil)
+ 		p.reportQosFlowFailures(smContext)
+ 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL:
++		p.acknowledgeSessionAMBR(smContext.Ref, false, false, true)
+ 		if err = smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(
+ 			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
+ 			smContext.Log.Errorf("Handle PDUSessionResourceModifyUnsuccessfulTransfer failed: %+v", err)
+diff --git a/internal/sbi/processor/processor.go b/internal/sbi/processor/processor.go
+index d17355a499ba45dccfcacc50bce9c9028d4293c0..7e560d9d785b762c30a4ec17ffc32706107e5d4d 100644
+--- a/internal/sbi/processor/processor.go
++++ b/internal/sbi/processor/processor.go
+@@ -29,9 +29,10 @@ type Processor struct {
+ 	retrySlotCh      chan struct{}
+ 	retryKickCh      chan struct{}
+ 	// retryBudget overrides factory Charging.RetryBudget when non-zero (tests).
+-	retryBudget      time.Duration
+-	activePFCPMu     sync.RWMutex
+-	activePFCPClient ActivePFCPClient
++	retryBudget       time.Duration
++	activePFCPMu      sync.RWMutex
++	activePFCPClient  ActivePFCPClient
++	sessionAMBRQueues sync.Map // map[SMContext.Ref]*sessionAMBRModificationQueue
+ }
+ 
+ func NewProcessor(smf ProcessorSmf) (*Processor, error) {
+diff --git a/internal/sbi/processor/session_release.go b/internal/sbi/processor/session_release.go
+index 937265088ddcb8e8688beae534da936a9942546a..2cfcc2cd112ca142f13311f95322524075d4ceb3 100644
+--- a/internal/sbi/processor/session_release.go
++++ b/internal/sbi/processor/session_release.go
+@@ -16,6 +16,7 @@ func (p *Processor) RemoveSMContextFromAllNF(smContext *smf_context.SMContext, s
+ 	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
+ 		return
+ 	}
++	p.cancelSessionAMBR(smContext.Ref)
+ 	work := p.queueSMContextRelease(smContext, sendNotification)
+ 	if work.removalScheduled || time.Now().Before(work.retryAt) {
+ 		return
+diff --git a/internal/sbi/processor/ulcl_procedure.go b/internal/sbi/processor/ulcl_procedure.go
+index 82513a0c6cb8f9ab2b0f9a7a72f44f50daea42e0..dda7101f8274f5e53938d9d895d93f1c7538f04c 100644
+--- a/internal/sbi/processor/ulcl_procedure.go
++++ b/internal/sbi/processor/ulcl_procedure.go
+@@ -40,6 +40,9 @@ func (p *Processor) AddPDUSessionAnchorAndULCL(smContext *context.SMContext) err
+ 			if err = bpMGR.ActivatingPath.ActivateTunnelAndPDR(smContext, 255, bindings...); err != nil {
+ 				return err
+ 			}
++			// ApplyUsageMonitoring runs before this path is activated. Attach the
++			// existing monitoring URR before establishing any PFCP session.
++			smContext.AttachUsageMonitoringToPath(bpMGR.ActivatingPath)
+ 			// N1N2MessageTransfer Here
+ 
+ 			// Establish PSA2
+diff --git a/internal/context/session_ambr_build.go b/internal/context/session_ambr_build.go
+new file mode 100644
+index 0000000..95e4c3e
+--- /dev/null
++++ b/internal/context/session_ambr_build.go
+@@ -0,0 +1,162 @@
++package context
++
++import (
++	"fmt"
++	"strconv"
++	"strings"
++
++	nasie "github.com/free5gc/nas/ie"
++	"github.com/free5gc/nas/message"
++	ngapie "github.com/free5gc/ngap/ie"
++	"github.com/free5gc/openapi/models"
++)
++
++const ngapSessionAMBRMaxBps int64 = 4000000000000
++
++type sessionAMBRRate struct {
++	bps   int64
++	unit  nasie.BitRateType
++	value uint16
++}
++
++type sessionAMBRRates struct {
++	uplink   sessionAMBRRate
++	downlink sessionAMBRRate
++}
++
++func selectedSessionAMBRRates(smContext *SMContext) (sessionAMBRRates, error) {
++	if smContext == nil {
++		return sessionAMBRRates{}, fmt.Errorf("SM context is nil")
++	}
++
++	sessionRule := smContext.SelectedSessionRule()
++	if sessionRule == nil || sessionRule.Pcf_SMPolCtrl_SessionRule == nil {
++		return sessionAMBRRates{}, fmt.Errorf("selected session rule is missing")
++	}
++	if sessionRule.AuthSessAmbr == nil {
++		return sessionAMBRRates{}, fmt.Errorf("selected session rule Session-AMBR is missing")
++	}
++
++	return sessionAMBRRatesFor(sessionRule.AuthSessAmbr)
++}
++
++func sessionAMBRRatesFor(ambr *models.Ambr) (sessionAMBRRates, error) {
++	if ambr == nil {
++		return sessionAMBRRates{}, fmt.Errorf("Session-AMBR is missing")
++	}
++
++	uplink, err := parseSessionAMBRRate("uplink", ambr.Uplink)
++	if err != nil {
++		return sessionAMBRRates{}, err
++	}
++	downlink, err := parseSessionAMBRRate("downlink", ambr.Downlink)
++	if err != nil {
++		return sessionAMBRRates{}, err
++	}
++	return sessionAMBRRates{uplink: uplink, downlink: downlink}, nil
++}
++
++func validateSessionAMBR(ambr *models.Ambr) error {
++	_, err := sessionAMBRRatesFor(ambr)
++	return err
++}
++
++var sessionAMBRUnits = [...]string{"bps", "Kbps", "Mbps", "Gbps", "Tbps"}
++
++func parseSessionAMBRRate(direction, rate string) (sessionAMBRRate, error) {
++	bps, err := parseSessionAMBRBps(rate)
++	if err != nil {
++		return sessionAMBRRate{}, fmt.Errorf("invalid %s Session-AMBR %q", direction, rate)
++	}
++	if bps > ngapSessionAMBRMaxBps {
++		return sessionAMBRRate{}, fmt.Errorf("%s Session-AMBR %q cannot be represented on N1, N2 and N4", direction, rate)
++	}
++	if bps == 0 {
++		// The NAS library has always encoded zero as a zero value with the
++		// 1 Kbps unit. Keep that accepted establishment behavior.
++		return sessionAMBRRate{unit: nasie.Rate_1Kbps}, nil
++	}
++	// TS 24.501 table 9.11.4.14.1 encodes a 16-bit multiple of a bitrate unit.
++	for group, scale := 3, int64(1e12); group >= 0; group, scale = group-1, scale/1000 {
++		for shift := 0; shift <= 4; shift++ {
++			step := scale << (2 * shift)
++			if bps%step == 0 && bps/step <= 65535 {
++				return sessionAMBRRate{bps, nasie.BitRateType(1 + 5*group + shift), uint16(bps / step)}, nil
++			}
++		}
++	}
++	return sessionAMBRRate{}, fmt.Errorf("%s Session-AMBR %q cannot be represented on N1, N2 and N4", direction, rate)
++}
++
++func parseSessionAMBRBps(rate string) (int64, error) {
++	fields := strings.Fields(rate)
++	if len(fields) != 2 {
++		return 0, fmt.Errorf("invalid bitrate")
++	}
++	number, unit := fields[0], fields[1]
++	whole, frac, dot := strings.Cut(number, ".")
++	if whole == "" || (dot && frac == "") || strings.Trim(whole+frac, "0123456789") != "" {
++		return 0, fmt.Errorf("invalid bitrate")
++	}
++	frac = strings.TrimRight(frac, "0")
++	for magnitude, name := range sessionAMBRUnits {
++		if name != unit || len(frac) > 3*magnitude {
++			continue
++		}
++		bps, err := strconv.ParseInt(whole+frac+strings.Repeat("0", 3*magnitude-len(frac)), 10, 64)
++		if err != nil {
++			return 0, err
++		}
++		return bps, nil
++	}
++	return 0, fmt.Errorf("unknown bitrate unit")
++}
++
++// BuildSessionAMBRModificationCommand builds the network-requested NAS
++// PDU SESSION MODIFICATION COMMAND with only the Session-AMBR IE.
++func BuildSessionAMBRModificationCommand(smContext *SMContext) ([]byte, error) {
++	rates, err := selectedSessionAMBRRates(smContext)
++	if err != nil {
++		return nil, err
++	}
++	if smContext.PDUSessionID < 1 || smContext.PDUSessionID > 15 {
++		return nil, fmt.Errorf("PDU session ID %d is out of range", smContext.PDUSessionID)
++	}
++
++	sessionAMBR := &nasie.SessAMBR{
++		UnitUplink: rates.uplink.unit, ValueUplink: rates.uplink.value,
++		UnitDownlink: rates.downlink.unit, ValueDownlink: rates.downlink.value,
++	}
++
++	command := &message.PDUSessModCmd{
++		PDUSessId: uint8(smContext.PDUSessionID),
++		PTI:       0,
++		SessAMBR:  sessionAMBR,
++	}
++	return command.MarshalBinary()
++}
++
++// BuildSessionAMBRResourceModifyRequestTransfer builds the NGAP PDU Session
++// Resource Modify Request Transfer with only the aggregate maximum bitrate IE.
++func BuildSessionAMBRResourceModifyRequestTransfer(smContext *SMContext) ([]byte, error) {
++	rates, err := selectedSessionAMBRRates(smContext)
++	if err != nil {
++		return nil, err
++	}
++
++	transfer := ngapie.PDUSessionResourceModifyRequestTransfer{
++		ProtocolIEs: &ngapie.ProtocolIEContainerPDUSessionResourceModifyRequestTransferIEs{
++			List: []ngapie.PDUSessionResourceModifyRequestTransferIEs{{
++				PDUSessionAggregateMaximumBitRate: &ngapie.PDUSessionAggregateMaximumBitRate{
++					PDUSessionAggregateMaximumBitRateDL: &ngapie.BitRate{Value: rates.downlink.bps},
++					PDUSessionAggregateMaximumBitRateUL: &ngapie.BitRate{Value: rates.uplink.bps},
++				},
++			}},
++		},
++	}
++	buf, err := ngapie.MarshalBinary(&transfer)
++	if err != nil {
++		return nil, fmt.Errorf("encode Session-AMBR resource modify request transfer: %w", err)
++	}
++	return buf, nil
++}
+diff --git a/internal/context/session_ambr_build_internal_test.go b/internal/context/session_ambr_build_internal_test.go
+new file mode 100644
+index 0000000..a7dfc88
+--- /dev/null
++++ b/internal/context/session_ambr_build_internal_test.go
+@@ -0,0 +1,146 @@
++package context
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	nasie "github.com/free5gc/nas/ie"
++	"github.com/free5gc/nas/message"
++	ngapie "github.com/free5gc/ngap/ie"
++	"github.com/free5gc/openapi/models"
++)
++
++func TestBuildSessionAMBRModificationCommand(t *testing.T) {
++	smContext := newGSMTestContext()
++	smContext.Pti = 23
++	smContext.SelectedSessionRule().AuthSessAmbr = &models.Ambr{
++		Uplink: "10 Mbps", Downlink: "1 Mbps",
++	}
++
++	encoded, err := BuildSessionAMBRModificationCommand(smContext)
++	require.NoError(t, err)
++
++	decodedMessage, err := message.ParseGSM(encoded)
++	require.NoError(t, err)
++	command, ok := decodedMessage.(*message.PDUSessModCmd)
++	require.True(t, ok)
++	require.Equal(t, message.MsgTypePDUSessModCmd, command.MsgType())
++	require.Equal(t, uint8(0), command.ProcedureTransactionID())
++	require.Equal(t, uint8(10), command.PDUSessionID())
++	require.NotNil(t, command.SessAMBR)
++	require.Equal(t, nasie.Rate_1Mbps, command.SessAMBR.UnitUplink)
++	require.Equal(t, uint16(10), command.SessAMBR.ValueUplink)
++	require.Equal(t, nasie.Rate_1Mbps, command.SessAMBR.UnitDownlink)
++	require.Equal(t, uint16(1), command.SessAMBR.ValueDownlink)
++	require.Nil(t, command.Cause5GSM)
++}
++
++func TestBuildSessionAMBRResourceModifyRequestTransfer(t *testing.T) {
++	smContext := newGSMTestContext()
++	smContext.SelectedSessionRule().AuthSessAmbr = &models.Ambr{
++		Uplink: "10 Mbps", Downlink: "1 Mbps",
++	}
++
++	encoded, err := BuildSessionAMBRResourceModifyRequestTransfer(smContext)
++	require.NoError(t, err)
++
++	var transfer ngapie.PDUSessionResourceModifyRequestTransfer
++	require.NoError(t, ngapie.UnmarshalBinary(encoded, &transfer))
++	require.NotNil(t, transfer.ProtocolIEs)
++	require.Len(t, transfer.ProtocolIEs.List, 1)
++
++	ie := transfer.ProtocolIEs.List[0]
++	require.NotNil(t, ie.PDUSessionAggregateMaximumBitRate)
++	require.Equal(t, ngapie.CriticalityPresentReject, ie.Criticality().Value)
++	require.Nil(t, ie.QosFlowAddOrModifyRequestList)
++	require.Equal(t, int64(10000000), ie.PDUSessionAggregateMaximumBitRate.PDUSessionAggregateMaximumBitRateUL.Value)
++	require.Equal(t, int64(1000000), ie.PDUSessionAggregateMaximumBitRate.PDUSessionAggregateMaximumBitRateDL.Value)
++}
++
++func TestSessionAMBRFractionalRate(t *testing.T) {
++	sm := newGSMTestContext()
++	sm.SelectedSessionRule().AuthSessAmbr = &models.Ambr{Uplink: "0.125 Mbps", Downlink: "1.5 Mbps"}
++	n1, err := BuildSessionAMBRModificationCommand(sm)
++	require.NoError(t, err)
++	decoded, err := message.ParseGSM(n1)
++	require.NoError(t, err)
++	rate := decoded.(*message.PDUSessModCmd).SessAMBR
++	require.Equal(t, nasie.Rate_1Kbps, rate.UnitUplink)
++	require.Equal(t, uint16(125), rate.ValueUplink)
++	n2, err := BuildSessionAMBRResourceModifyRequestTransfer(sm)
++	require.NoError(t, err)
++	var transfer ngapie.PDUSessionResourceModifyRequestTransfer
++	require.NoError(t, ngapie.UnmarshalBinary(n2, &transfer))
++	ambr := transfer.ProtocolIEs.List[0].PDUSessionAggregateMaximumBitRate
++	require.EqualValues(t, 125000, ambr.PDUSessionAggregateMaximumBitRateUL.Value)
++	require.EqualValues(t, 1500000, ambr.PDUSessionAggregateMaximumBitRateDL.Value)
++	sm.SelectedSessionRule().AuthSessAmbr.Uplink = "125001 bps"
++	_, err = BuildSessionAMBRModificationCommand(sm)
++	require.Error(t, err)
++}
++
++func TestBuildSessionAMBRRequestsRejectMissingOrMalformedAMBR(t *testing.T) {
++	cases := []struct {
++		name        string
++		makeContext func() *SMContext
++	}{
++		{
++			name:        "nil context",
++			makeContext: func() *SMContext { return nil },
++		},
++		{
++			name: "missing selected rule",
++			makeContext: func() *SMContext {
++				smContext := newGSMTestContext()
++				smContext.SelectedSessionRuleID = "missing"
++				return smContext
++			},
++		},
++		{
++			name: "missing AMBR",
++			makeContext: func() *SMContext {
++				smContext := newGSMTestContext()
++				smContext.SelectedSessionRule().AuthSessAmbr = nil
++				return smContext
++			},
++		},
++		{
++			name: "malformed uplink",
++			makeContext: func() *SMContext {
++				smContext := newGSMTestContext()
++				smContext.SelectedSessionRule().AuthSessAmbr.Uplink = "not-a-rate"
++				return smContext
++			},
++		},
++		{
++			name: "malformed downlink",
++			makeContext: func() *SMContext {
++				smContext := newGSMTestContext()
++				smContext.SelectedSessionRule().AuthSessAmbr.Downlink = "10 bananas"
++				return smContext
++			},
++		},
++	}
++
++	builders := []struct {
++		name  string
++		build func(*SMContext) ([]byte, error)
++	}{
++		{name: "NAS", build: BuildSessionAMBRModificationCommand},
++		{name: "NGAP", build: BuildSessionAMBRResourceModifyRequestTransfer},
++	}
++	for _, builder := range builders {
++		t.Run(builder.name, func(t *testing.T) {
++			for _, tc := range cases {
++				t.Run(tc.name, func(t *testing.T) {
++					var err error
++					require.NotPanics(t, func() {
++						_, err = builder.build(tc.makeContext())
++					})
++					require.Error(t, err)
++				})
++			}
++		})
++	}
++}
+diff --git a/internal/context/ulcl_usage_monitoring.go b/internal/context/ulcl_usage_monitoring.go
+new file mode 100644
+index 0000000..2ac3ce3
+--- /dev/null
++++ b/internal/context/ulcl_usage_monitoring.go
+@@ -0,0 +1,38 @@
++package context
++
++// AttachUsageMonitoringToPath attaches the existing session-level monitoring URR to the
++// anchor PDRs of a newly activated ULCL path. ApplyUsageMonitoring runs before ULCL brings
++// an additional path up, so the ULCL procedure calls this after path activation and before
++// sending PFCP to the new anchor.
++func (c *SMContext) AttachUsageMonitoringToPath(path *DataPath) {
++	if c == nil || path == nil || !path.Activated || !c.UmcSupported() {
++		return
++	}
++
++	c.monitoringMu.Lock()
++	defer c.monitoringMu.Unlock()
++
++	um := c.UsageMonitoring
++	if um == nil {
++		return
++	}
++	sessionRule := c.SelectedSessionRule()
++	if sessionRule == nil || sessionRule.Pcf_SMPolCtrl_SessionRule == nil || sessionRule.RefUmData == "" {
++		return
++	}
++	umID := sessionRule.RefUmData
++	umData := um.UmDecs[umID]
++	if umData == nil || umData.VolumeThreshold <= 0 {
++		return
++	}
++	urrID, ok := um.urrIDs[umID]
++	if !ok {
++		return
++	}
++
++	for node := path.FirstDPNode; node != nil; node = node.Next() {
++		if node.IsAnchorUPF() {
++			c.installMonitoringUrr(node, umID, urrID, uint64(umData.VolumeThreshold))
++		}
++	}
++}
+diff --git a/internal/context/ulcl_usage_monitoring_test.go b/internal/context/ulcl_usage_monitoring_test.go
+new file mode 100644
+index 0000000..76632e9
+--- /dev/null
++++ b/internal/context/ulcl_usage_monitoring_test.go
+@@ -0,0 +1,64 @@
++package context_test
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/free5gc/openapi/models"
++	smf_context "github.com/free5gc/smf/internal/context"
++)
++
++func TestULCLMonitoringPathSwitchAttachesAndAccountsAnchorsOnce(t *testing.T) {
++	sm := newTIPolicyContext(t)
++	installDefault(t, sm)
++	sm.SmPolicySuppFeat = "3F"
++	sm.SelectedSessionRule().RefUmData = "um1"
++	sm.ApplyUsageMonitoring(umDecision("um1", 1000000))
++
++	oldPath := sm.Tunnel.DataPathPool.GetDefaultPath()
++	oldAnchor := oldPath.FirstDPNode
++	for !oldAnchor.IsAnchorUPF() {
++		oldAnchor = oldAnchor.Next()
++	}
++	oldUrr := monitoringUrr(t, sm)
++
++	newAnchor := smf_context.NewDataPathNode()
++	for _, candidate := range smf_context.GetSelf().UserPlaneInformation.UPFs {
++		if candidate.UPF.UUID() != oldAnchor.UPF.UUID() {
++			newAnchor.UPF = candidate.UPF
++			break
++		}
++	}
++	require.NotNil(t, newAnchor.UPF)
++	newAnchor.UpLinkTunnel.PDR = &smf_context.PDR{PDRID: 101}
++	newAnchor.DownLinkTunnel.PDR = &smf_context.PDR{PDRID: 102}
++	newPath := &smf_context.DataPath{Activated: true, FirstDPNode: newAnchor}
++	sm.Tunnel.AddDataPath(newPath)
++
++	// The ULCL procedure calls this after activating the path and before PFCP.
++	sm.AttachUsageMonitoringToPath(newPath)
++	sm.AttachUsageMonitoringToPath(newPath)
++	for _, tunnel := range []*smf_context.GTPTunnel{newAnchor.UpLinkTunnel, newAnchor.DownLinkTunnel} {
++		require.Len(t, tunnel.PDR.URR, 1)
++		require.Equal(t, oldUrr.URRID, tunnel.PDR.URR[0].URRID)
++	}
++
++	// Removing the old path releases its monitoring URR. The PFCP remove response
++	// supplies the final report; no report is synthesized during the switch.
++	sm.PreRemoveDataPath(oldPath)
++	require.Equal(t, smf_context.RULE_REMOVE, sm.GetUrrState(oldAnchor.UPF.UUID(), oldUrr.URRID))
++	require.Nil(t, sm.BeginUsageMonitoringUpdate())
++
++	identity := smf_context.UsageReportIdentity{UsageReportSequenceNumber: 7, HasUsageReportSequenceNumber: true}
++	sm.RecordUsageMonitoringReports([]smf_context.UsageReport{
++		{UrrId: oldUrr.URRID, UpfId: oldAnchor.UPF.UUID(), TotalVolume: 32,
++			ReportTpye: models.Chf_ConvCharging_TriggerType_FINAL, ReportIdentity: identity},
++		{UrrId: oldUrr.URRID, UpfId: oldAnchor.UPF.UUID(), TotalVolume: 32,
++			ReportTpye: models.Chf_ConvCharging_TriggerType_FINAL, ReportIdentity: identity},
++		{UrrId: oldUrr.URRID, UpfId: newAnchor.UPF.UUID(), TotalVolume: 16,
++			ReportIdentity: identity},
++	})
++	require.Equal(t, []models.Pcf_SMPolCtrl_AccuUsageReport{{RefUmIds: "um1", VolUsage: 48}},
++		sm.UsageMonitoringDeleteReports())
++}
+diff --git a/internal/sbi/processor/session_ambr_modify.go b/internal/sbi/processor/session_ambr_modify.go
+new file mode 100644
+index 0000000..a7b529d
+--- /dev/null
++++ b/internal/sbi/processor/session_ambr_modify.go
+@@ -0,0 +1,263 @@
++package processor
++
++import (
++	stdctx "context"
++	"fmt"
++	"sync"
++	"time"
++
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/logger"
++	"github.com/free5gc/smf/pkg/factory"
++)
++
++const (
++	sessionAMBRN1ContentID = "GSM_NAS"
++	sessionAMBRN2ContentID = "N2SmInformation"
++)
++
++type sessionAMBRModification struct {
++	supi          string
++	apiPrefix     string
++	amfInstanceID string
++	request       models.N1N2MessageTransferRequestBody
++}
++
++type sessionAMBRModificationQueue struct {
++	mu      sync.Mutex
++	pending *sessionAMBRModification
++	active  *sessionAMBRAcknowledgements
++	running bool
++	closed  bool
++}
++
++type sessionAMBRAcknowledgements struct {
++	nas, ngap bool
++	cancel    stdctx.CancelFunc
++}
++
++func (p *Processor) cancelSessionAMBR(ref string) {
++	value, ok := p.sessionAMBRQueues.Load(ref)
++	if !ok {
++		return
++	}
++	queue := value.(*sessionAMBRModificationQueue)
++	queue.mu.Lock()
++	defer queue.mu.Unlock()
++	queue.pending = nil
++	if queue.active != nil {
++		queue.active.cancel()
++		queue.active = nil
++	}
++}
++
++func (p *Processor) acknowledgeSessionAMBR(ref string, nas, ngap, failed bool) bool {
++	value, ok := p.sessionAMBRQueues.Load(ref)
++	if !ok {
++		return false
++	}
++	queue := value.(*sessionAMBRModificationQueue)
++	queue.mu.Lock()
++	defer queue.mu.Unlock()
++	active := queue.active
++	if active == nil {
++		return false
++	}
++	active.nas = active.nas || nas
++	active.ngap = active.ngap || ngap
++	if failed || active.nas && active.ngap {
++		if failed {
++			logger.PduSessLog.Warnf("Session-AMBR modification rejected or released for SMContext[%s]", ref)
++		}
++		queue.active = nil
++		active.cancel()
++	}
++	return true
++}
++
++func (p *Processor) queueSessionAMBRModification(smContext *context.SMContext) {
++	modification, err := buildSessionAMBRModification(smContext)
++	if err != nil {
++		logger.PduSessLog.Errorf("build Session-AMBR modification failed: %v", err)
++		return
++	}
++	for {
++		candidate := new(sessionAMBRModificationQueue)
++		value, _ := p.sessionAMBRQueues.LoadOrStore(smContext.Ref, candidate)
++		queue := value.(*sessionAMBRModificationQueue)
++
++		queue.mu.Lock()
++		if queue.closed {
++			queue.mu.Unlock()
++			continue
++		}
++		queue.pending = &modification
++		if queue.running {
++			queue.mu.Unlock()
++			return
++		}
++		queue.running = true
++		queue.mu.Unlock()
++
++		go p.runSessionAMBRModificationQueue(smContext.Ref, queue)
++		return
++	}
++}
++
++func buildSessionAMBRModification(smContext *context.SMContext) (sessionAMBRModification, error) {
++	if smContext == nil || smContext.Smf_PDUSess_SmContextCreateData == nil {
++		return sessionAMBRModification{}, fmt.Errorf("SM context create data is nil")
++	}
++
++	n1, err := context.BuildSessionAMBRModificationCommand(smContext)
++	if err != nil {
++		return sessionAMBRModification{}, fmt.Errorf("build Session-AMBR NAS command: %w", err)
++	}
++	mod := sessionAMBRModification{
++		supi:          smContext.Supi,
++		apiPrefix:     smContext.CommunicationClientApiPrefix,
++		amfInstanceID: smContext.AMFProfile.NfInstanceId,
++		request: models.N1N2MessageTransferRequestBody{
++			BinaryDataN1Message: related(sessionAMBRN1ContentID, n1),
++			JsonData: &models.Amf_Comm_N1N2MessageTransferReqData{
++				PduSessionId: smContext.PDUSessionID,
++				N1MessageContainer: &models.Amf_Comm_N1MessageContainer{
++					N1MessageClass: models.Amf_Comm_N1MessageClass_SM,
++					N1MessageContent: &models.RefToBinaryData{
++						ContentId: sessionAMBRN1ContentID,
++					},
++				},
++			},
++		},
++	}
++	if smContext.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED {
++		return mod, nil
++	}
++	n2, err := context.BuildSessionAMBRResourceModifyRequestTransfer(smContext)
++	if err != nil {
++		return sessionAMBRModification{}, fmt.Errorf("build Session-AMBR NGAP transfer: %w", err)
++	}
++	mod.request.BinaryDataN2Information = related(sessionAMBRN2ContentID, n2)
++	mod.request.JsonData.N2InfoContainer = &models.Amf_Comm_N2InfoContainer{
++		N2InformationClass: models.Amf_Comm_N2InformationClass_SM,
++		SmInfo: &models.Amf_Comm_N2SmInformation{
++			PduSessionId: smContext.PDUSessionID, SNssai: smContext.SNssai,
++			N2InfoContent: &models.Amf_Comm_N2InfoContent{
++				NgapIeType: models.Amf_Comm_NgapIeType_PDU_RES_MOD_REQ,
++				NgapData:   &models.RefToBinaryData{ContentId: sessionAMBRN2ContentID},
++			},
++		},
++	}
++	return mod, nil
++}
++
++func (p *Processor) runSessionAMBRModificationQueue(
++	smContextRef string, queue *sessionAMBRModificationQueue,
++) {
++	for {
++		queue.mu.Lock()
++		if queue.pending == nil {
++			queue.running = false
++			queue.closed = true
++			p.sessionAMBRQueues.CompareAndDelete(smContextRef, queue)
++			queue.mu.Unlock()
++			return
++		}
++		modification := *queue.pending
++		queue.pending = nil
++		lifetime, cancel := stdctx.WithCancel(stdctx.Background())
++		active := &sessionAMBRAcknowledgements{cancel: cancel}
++		queue.active = active
++		if modification.request.JsonData.N2InfoContainer == nil {
++			active.ngap = true
++		}
++		queue.mu.Unlock()
++
++		t3591 := factory.SmfConfig.Configuration.T3591
++		for attempt := 0; lifetime.Err() == nil; attempt++ {
++			sent, terminal := p.sendSessionAMBRModification(lifetime, smContextRef, modification)
++			if terminal {
++				break
++			}
++			select {
++			case <-lifetime.Done():
++			case <-time.After(t3591.ExpireTime):
++				queue.mu.Lock()
++				retry := queue.active == active && !active.nas && t3591.Enable && attempt < t3591.MaxRetryTimes
++				queue.mu.Unlock()
++				if retry {
++					if sent {
++						modification.request.JsonData.N2InfoContainer = nil
++						modification.request.BinaryDataN2Information = nil
++					}
++					continue
++				}
++				logger.PduSessLog.Warnf("Session-AMBR acknowledgement timeout for SMContext[%s]", smContextRef)
++			}
++			break
++		}
++		cancel()
++		queue.mu.Lock()
++		queue.active = nil
++		queue.mu.Unlock()
++	}
++}
++
++func (p *Processor) sendSessionAMBRModification(
++	lifetime stdctx.Context, smContextRef string, modification sessionAMBRModification,
++) (sent, terminal bool) {
++	smContext := context.GetSMContextByRef(smContextRef)
++	if smContext == nil || context.GetSMContextById(modification.supi, modification.request.JsonData.PduSessionId) != smContext {
++		return false, true
++	}
++	if state := smContext.State(); state == context.InActive || state == context.InActivePending {
++		return false, true
++	}
++
++	ctx, _, err := context.GetSelf().GetTokenCtxForNFInstance(
++		models.Nrf_NFMgmt_ServiceName_NAMF_COMM,
++		models.Nrf_NFMgmt_NFType_AMF,
++		modification.amfInstanceID,
++	)
++	if err != nil {
++		logger.ConsumerLog.Warnf("get NAMF_COMM token for Session-AMBR modification failed: %v", err)
++		return false, false
++	}
++
++	ctx, cancel := stdctx.WithTimeout(ctx, factory.SmfConfig.Configuration.T3591.ExpireTime)
++	defer cancel()
++	stop := stdctx.AfterFunc(lifetime, cancel)
++	defer stop()
++	if lifetime.Err() != nil || context.GetSMContextById(modification.supi, modification.request.JsonData.PduSessionId) != smContext {
++		return false, true
++	}
++	response, err := p.Consumer().N1N2MessageTransfer(
++		ctx, modification.supi, modification.request, modification.apiPrefix,
++	)
++	if err != nil {
++		logger.ConsumerLog.Warnf("N1N2MessageTransfer for Session-AMBR modification failed: %v", err)
++		return false, lifetime.Err() != nil
++	}
++	if response == nil {
++		logger.ConsumerLog.Warn("N1N2MessageTransfer for Session-AMBR modification returned no response")
++		return false, false
++	}
++
++	switch response.Cause {
++	case models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED:
++		logger.PduSessLog.Infof("AMF initiated Session-AMBR modification for SMContext[%s]", smContextRef)
++		return true, false
++	case models.Amf_Comm_N1N2MessageTransferCause_ATTEMPTING_TO_REACH_UE:
++		return true, false
++	case models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED,
++		models.Amf_Comm_N1N2MessageTransferCause_UE_NOT_RESPONDING:
++		logger.PduSessLog.Warnf("AMF did not complete Session-AMBR modification for SMContext[%s]: %v",
++			smContextRef, response.Cause)
++		return false, false
++	default:
++		logger.PduSessLog.Warnf("AMF returned unexpected Session-AMBR modification cause for SMContext[%s]: %v",
++			smContextRef, response.Cause)
++	}
++	return false, true
++}
+diff --git a/internal/sbi/processor/session_ambr_modify_internal_test.go b/internal/sbi/processor/session_ambr_modify_internal_test.go
+new file mode 100644
+index 0000000..30f519f
+--- /dev/null
++++ b/internal/sbi/processor/session_ambr_modify_internal_test.go
+@@ -0,0 +1,138 @@
++package processor
++
++import (
++	"context"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/free5gc/openapi/models"
++	smf_context "github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
++)
++
++func newSessionAMBRModificationTestContext(t *testing.T) *smf_context.SMContext {
++	t.Helper()
++	smContext := &smf_context.SMContext{PDUSessionID: 9, SessionRules: make(map[string]*smf_context.SessionRule)}
++	smContext.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{
++		Supi:         "imsi-208930000009001",
++		PduSessionId: 9,
++		SNssai:       &models.Snssai{Sst: 1, Sd: "010203"},
++	}
++	smContext.Pti = 7
++	smContext.SessionRules["session-rule"] = &smf_context.SessionRule{
++		Pcf_SMPolCtrl_SessionRule: &models.Pcf_SMPolCtrl_SessionRule{
++			SessRuleId: "session-rule",
++			AuthSessAmbr: &models.Ambr{
++				Uplink:   "10 Mbps",
++				Downlink: "1 Mbps",
++			},
++		},
++	}
++	smContext.SelectedSessionRuleID = "session-rule"
++	return smContext
++}
++
++func TestBuildSessionAMBRModificationRequest(t *testing.T) {
++	smContext := newSessionAMBRModificationTestContext(t)
++
++	modification, err := buildSessionAMBRModification(smContext)
++	require.NoError(t, err)
++	require.NotNil(t, modification.request.JsonData)
++	require.Equal(t, int32(9), modification.request.JsonData.PduSessionId)
++	require.NotNil(t, modification.request.JsonData.N1MessageContainer)
++	require.Equal(t, models.Amf_Comm_N1MessageClass_SM, modification.request.JsonData.N1MessageContainer.N1MessageClass)
++	require.NotNil(t, modification.request.JsonData.N2InfoContainer)
++	require.Equal(t, models.Amf_Comm_N2InformationClass_SM,
++		modification.request.JsonData.N2InfoContainer.N2InformationClass)
++	require.NotNil(t, modification.request.JsonData.N2InfoContainer.SmInfo)
++	require.Equal(t, models.Amf_Comm_NgapIeType_PDU_RES_MOD_REQ,
++		modification.request.JsonData.N2InfoContainer.SmInfo.N2InfoContent.NgapIeType)
++	require.NotNil(t, modification.request.BinaryDataN1Message)
++	require.NotNil(t, modification.request.BinaryDataN2Information)
++	require.NotEmpty(t, modification.request.BinaryDataN1Message.Content)
++	require.NotNil(t, modification.request.BinaryDataN2Information.Content)
++}
++
++func TestBuildSessionAMBRModificationRequestRejectsMissingSessionRule(t *testing.T) {
++	smContext := newSessionAMBRModificationTestContext(t)
++	smContext.SelectedSessionRuleID = "missing"
++
++	_, err := buildSessionAMBRModification(smContext)
++	require.Error(t, err)
++}
++
++func TestQueueSessionAMBRModificationDoesNotRetainBuildFailure(t *testing.T) {
++	smContext := newSessionAMBRModificationTestContext(t)
++	smContext.SelectedSessionRuleID = "missing"
++	processor := new(Processor)
++
++	processor.queueSessionAMBRModification(smContext)
++
++	_, queued := processor.sessionAMBRQueues.Load(smContext.Ref)
++	require.False(t, queued)
++}
++
++func TestSessionAMBRIdleUsesNASOnly(t *testing.T) {
++	sm := newSessionAMBRModificationTestContext(t)
++	sm.UpCnxState = models.Smf_PDUSess_UpCnxState_DEACTIVATED
++	request, err := buildSessionAMBRModification(sm)
++	require.NoError(t, err)
++	require.NotEmpty(t, request.request.BinaryDataN1Message.Content)
++	require.Nil(t, request.request.BinaryDataN2Information)
++	require.Nil(t, request.request.JsonData.N2InfoContainer)
++}
++
++func TestSessionAMBRWaitsForUEAndRAN(t *testing.T) {
++	for _, nasFirst := range []bool{true, false} {
++		p := new(Processor)
++		ctx, cancel := context.WithCancel(context.Background())
++		q := &sessionAMBRModificationQueue{active: &sessionAMBRAcknowledgements{cancel: cancel}}
++		p.sessionAMBRQueues.Store("old-session", q)
++		require.False(t, p.acknowledgeSessionAMBR("replacement", true, true, false))
++		require.True(t, p.acknowledgeSessionAMBR("old-session", nasFirst, !nasFirst, false))
++		require.NoError(t, ctx.Err())
++		require.True(t, p.acknowledgeSessionAMBR("old-session", !nasFirst, nasFirst, false))
++		require.ErrorIs(t, ctx.Err(), context.Canceled)
++		require.False(t, p.acknowledgeSessionAMBR("old-session", true, true, false))
++	}
++}
++
++func TestSessionAMBRReleaseDropsPendingAndRejectStopsActive(t *testing.T) {
++	for _, release := range []bool{false, true} {
++		p := new(Processor)
++		ctx, cancel := context.WithCancel(context.Background())
++		q := &sessionAMBRModificationQueue{
++			active: &sessionAMBRAcknowledgements{cancel: cancel}, pending: new(sessionAMBRModification),
++		}
++		p.sessionAMBRQueues.Store("session", q)
++		if release {
++			p.cancelSessionAMBR("session")
++			require.Nil(t, q.pending)
++		} else {
++			require.True(t, p.acknowledgeSessionAMBR("session", false, false, true))
++			require.NotNil(t, q.pending)
++		}
++		require.ErrorIs(t, ctx.Err(), context.Canceled)
++		require.False(t, p.acknowledgeSessionAMBR("session", true, true, false))
++	}
++}
++
++func TestSessionAMBRReplaysRejectedQER(t *testing.T) {
++	e := newModIndTestEnv(t)
++	q := e.sm.Tunnel.DataPathPool[1].FirstDPNode.UpLinkTunnel.PDR.QER[0]
++	q.QFI = nil
++	q.MBR = &pfcptype.MBR{ULMBR: 1000, DLMBR: 1000}
++	q.State = smf_context.RULE_UPDATE
++	e.sm.AMBRQerMap[e.upf.GetUUID()] = q.QERID
++	reject := e.refuseN4()
++	require.False(t, e.p.ActivateUPFSession(e.sm, nil))
++	require.Len(t, reject.requests, 1)
++	require.Len(t, (<-reject.requests).UpdateQER, 1)
++	e.p.SetActivePFCPClient(e.pfcp)
++	require.True(t, e.p.ActivateUPFSession(e.sm, nil))
++	require.Len(t, e.pfcp.requests, 1)
++	require.Len(t, (<-e.pfcp.requests).UpdateQER, 1)
++	require.True(t, e.p.ActivateUPFSession(e.sm, nil))
++	require.Empty(t, e.pfcp.requests)
++}

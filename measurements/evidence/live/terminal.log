@@ -1,0 +1,5 @@
+ue.log:2026/12/07 10:29:38 [36m[INFO][36m[UE][PDU][0m PDU session AMBR: SessAMBR[UL:200*1M,DL:100*1M]
+ue.log:2026/12/07 10:29:49 [36m[INFO][36m[UE][PDU][0m PDU session AMBR updated: SessAMBR[UL:10*1M,DL:10*1M]
+ue.log:2026/12/07 10:30:09 [36m[INFO][36m[UE][PDU][0m PDU session AMBR updated: SessAMBR[UL:1*1M,DL:1*1M]
+gnb.log:2026/12/07 10:29:49 [36m[INFO][36m[GNB][NGAP][0m Applied PDU session AMBR amfUeNgapId 1 ranUeNgapId 1 pduSessionId 4 ul=10000000 bps dl=10000000 bps
+gnb.log:2026/12/07 10:30:09 [36m[INFO][36m[GNB][NGAP][0m Applied PDU session AMBR amfUeNgapId 1 ranUeNgapId 1 pduSessionId 4 ul=1000000 bps dl=1000000 bps

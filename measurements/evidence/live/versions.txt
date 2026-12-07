@@ -1,0 +1,6 @@
+kernel=7.0.0-44-generic
+gtp5g=0.10.3
+srcversion=BEA52CD79B359C440E78917
+94787ffddfc4b9e406a04fca3a4a9b16668c3ff51c99b3d81182e4cc1375d1b0  /home/star/umc-final.fStsBd/run/bin/smf
+e5f9b2fc7691dd0a288efefd7a0ba66a3a76f4c68ebc71d9ff4412c3d04bedc2  /home/star/umc-final.fStsBd/run/bin/pcf
+0ea6215b910ee6e830c8fe1b6c9abeaf4c8de16a4302ca83764144d72410e782  /home/star/umc-final.fStsBd/src/ran/build/free-ran-ue

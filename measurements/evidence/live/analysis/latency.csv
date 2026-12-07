@@ -1,0 +1,3 @@
+target_Mbps,report_to_update_ms,report_to_accepted_response_ms,first_low_interval_end_upper_bound_s
+10.0,4.812,5.067,2.734
+1.0,4.189,4.461,2.967

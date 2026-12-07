@@ -1,0 +1,13 @@
+filename:       /tmp/tmp.c282RiN4fx/root/gtp5g.ko
+alias:          net-pf-16-proto-16-family-gtp5g
+alias:          rtnl-link-gtp5g
+version:        0.10.3
+description:    Interface for 5G GTP encapsulated traffic
+author:         Muthuraman <muthuramane.cs03g@g2.nctu.edu.tw>
+author:         Yao-Wen Chang <yaowenowo@gmail.com>
+license:        GPL
+srcversion:     29EBA1A00B354308B49053F
+depends:        udp_tunnel
+name:           gtp5g
+retpoline:      Y
+vermagic:       7.0.0-44-generic SMP preempt mod_unload modversions 

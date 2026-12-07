@@ -1,0 +1,5 @@
+2026-12-07T10:46:25.543331405Z[36m [INFO][UDR][GIN] [0m| 204 |       127.0.0.1 | PATCH   | /nudr-dr/v2/policy-data/ues/imsi-208930000000001/sm-data |  |
+2026-12-07T10:46:25.994360146Z[36m [INFO][UDR][GIN] [0m| 204 |       127.0.0.1 | PATCH   | /nudr-dr/v2/policy-data/ues/imsi-208930000000001/sm-data |  |
+2026-12-07T10:46:27.610077988Z[36m [INFO][UDR][GIN] [0m| 204 |       127.0.0.1 | PATCH   | /nudr-dr/v2/policy-data/ues/imsi-208930000000001/sm-data |  |
+2026-12-07T10:46:38.821057992Z[36m [INFO][UDR][GIN] [0m| 204 |       127.0.0.1 | PATCH   | /nudr-dr/v2/policy-data/ues/imsi-208930000000001/sm-data |  |
+2026-12-07T10:46:58.589471910Z[36m [INFO][UDR][GIN] [0m| 204 |       127.0.0.1 | PATCH   | /nudr-dr/v2/policy-data/ues/imsi-208930000000001/sm-data |  |

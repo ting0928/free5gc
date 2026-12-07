@@ -1,0 +1,2 @@
+Receiver application bytes: 1000800; monitored URR bytes: 1001135; UDR remaining bytes: 51427665.
+URR minus application: +335 bytes (+0.03347%); UDR debit: 1001135 bytes.

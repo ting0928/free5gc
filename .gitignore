@@ -20,6 +20,21 @@ cscope.*
 log/
 *.log
 *.pcap
+!/measurements/evidence/dual-flow/guest.log
+!/measurements/evidence/final/policy.log
+!/measurements/evidence/final/regression.pcap
+!/measurements/evidence/final/seed.log
+!/measurements/evidence/final/terminal.log
+!/measurements/evidence/final/udr-patch.log
+!/measurements/evidence/live/policy.log
+!/measurements/evidence/live/regression.pcap
+!/measurements/evidence/live/seed.log
+!/measurements/evidence/live/terminal.log
+!/measurements/evidence/live/udr-patch.log
+!/measurements/evidence/monthly/policy.log
+!/measurements/evidence/monthly/seed.log
+!/measurements/evidence/monthly/udr-patch.log
+!/measurements/evidence/step5-partial/partial.pcap
 
 # build
 bin/

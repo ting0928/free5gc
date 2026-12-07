@@ -1,0 +1,953 @@
+diff --git a/README.md b/README.md
+index a1e13797e0264fbb8c6e7553cc6dcd0cb456da8f..4101fc04355ab224a056284c9841584c1fdd0d2c 100644
+--- a/README.md
++++ b/README.md
+@@ -113,6 +113,20 @@ Support Session AMBR and MFBR.
+         echo 0 >  /proc/gtp5g/qos
+         ```
+ 
++### Two-level QoS
++When QoS is enabled, a PDR may reference a shared Session-AMBR QER and a
++per-flow QER. The shared QER has no QFI or QFI zero and carries the aggregate
++UL/DL MBR. The per-flow QER has a non-zero QFI and carries that flow's UL/DL
++MBR. Packets consume the shared policer once and the selected flow policer
++once. A single QER keeps the existing single-level behavior.
++
++For a private lab check, install the module only in the disposable lab kernel,
++set `/proc/gtp5g/qos` to `1`, and create two PDRs per direction with the same
++Session-AMBR QER ID and separate flow QER IDs. Drive traffic on both QFIs in
++both directions. The sum of the flow rates must stay under Session-AMBR, and
++each flow must stay under its own MBR. Update one flow QER, then delete it and
++confirm the other flow and the shared rate continue without a stale pointer.
++
+ ### Enable/Disable GTP-U Sequence Number (Default is enabled)
+ Support GTP-U Sequence Number.
+ 
+diff --git a/include/pdr.h b/include/pdr.h
+index 8fbcd91170391f53775699c84fe841556cf91a55..84029c8f982574ad5beed81a64276cba1e77ed6c 100644
+--- a/include/pdr.h
++++ b/include/pdr.h
+@@ -78,10 +78,11 @@ struct pdr {
+     struct pdi *pdi;
+     u32 *far_id;
+     struct far __rcu *far;
+-    u32 *qer_ids; 
++    u32 *qer_ids;
+     u32 qer_num;
+     u8  qfi;
+-    struct qer __rcu *qer_with_rate;
++    struct qer __rcu *qer_session_ambr;
++    struct qer __rcu *qer_flow;
+     uint8_t ul_dl_gate;
+     u32 *urr_ids;
+     u32 urr_num;
+@@ -118,6 +119,9 @@ int find_urr_id_in_pdr(struct pdr *, u32);
+ 
+ void pdr_append(u64, u16, struct pdr *, struct gtp5g_dev *);
+ void pdr_update_hlist_table(struct pdr *, struct gtp5g_dev *);
++void pdr_refresh_qos(struct pdr *, struct gtp5g_dev *);
++int pdr_retire_qer_ids(u32 *);
++void pdr_clear_qer_refs(struct qer *, struct gtp5g_dev *);
+ 
+ void unix_sock_client_delete(struct pdr *);
+ int unix_sock_client_new(struct pdr *);
+diff --git a/include/qer.h b/include/qer.h
+index 20c7fe22735914a21e589dff7b84a4a3d589aba3..be0f6b8abbe722fcc28455cb3d8023d976079e54 100644
+--- a/include/qer.h
++++ b/include/qer.h
+@@ -43,16 +43,18 @@ struct qer {
+     struct net_device *dev;
+     struct rcu_head rcu_head;
+ 
+-    TrafficPolicer  *ul_policer, *dl_policer;  
++    TrafficPolicer __rcu *ul_policer;
++    TrafficPolicer __rcu *dl_policer;
+ };
+ 
+ void qer_context_delete(struct qer *);
+ struct qer *find_qer_by_id(struct gtp5g_dev *, u64, u32);
+ void qer_update(struct qer *, struct gtp5g_dev *);
+ void qer_append(u64, u32, struct qer *, struct gtp5g_dev *);
++int qer_update_policers(struct qer *, bool, u64, bool, u64);
+ int qer_get_pdr_ids(u16 *, int, struct qer *, struct gtp5g_dev *);
+ int qer_set_pdr(struct pdr *, struct gtp5g_dev *);
+ void del_related_qer_hash(struct gtp5g_dev *, struct pdr *);
+-void set_pdr_qer_with_rate_null(struct qer *, struct gtp5g_dev *);
++void pdr_clear_qer_refs(struct qer *, struct gtp5g_dev *);
+ 
+ #endif // __QER_H__
+diff --git a/include/trTCM.h b/include/trTCM.h
+index 0c20f38e58497035defd8b3ebadc3bae36de4546..2fbe42759c4d3c3de9e85b86ab5467c40ce90ab6 100644
+--- a/include/trTCM.h
++++ b/include/trTCM.h
+@@ -1,4 +1,8 @@
++#ifndef __TRTCM_H__
++#define __TRTCM_H__
++
+ #include <linux/ktime.h>
++#include <linux/rcupdate.h>
+ 
+ typedef enum {
+     Green,
+@@ -18,8 +22,12 @@ typedef struct {
+     u64 refillTokenTime;
+ 
+     spinlock_t lock;
++    struct rcu_head rcu_head;
+ } TrafficPolicer;
+ 
+ TrafficPolicer* newTrafficPolicer(u64);
+ void refillTokens(TrafficPolicer*);
+ Color policePacket(TrafficPolicer*, int);
++
++#endif
++
+diff --git a/src/genl/genl_pdr.c b/src/genl/genl_pdr.c
+index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa83e6b53f 100644
+--- a/src/genl/genl_pdr.c
++++ b/src/genl/genl_pdr.c
+@@ -153,11 +153,13 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
+     else
+         netnsfd = -1;
+ 
++    rtnl_lock();
+     rcu_read_lock();
+ 
+     gtp = gtp5g_find_dev(sock_net(skb->sk), ifindex, netnsfd);
+     if (!gtp) {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENODEV;
+     }
+ 
+@@ -169,12 +171,14 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
+         pdr_id = nla_get_u16(info->attrs[GTP5G_PDR_ID]);
+     } else {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENODEV;
+     }
+ 
+     pdr = find_pdr_by_id(gtp, seid, pdr_id);
+     if (!pdr) {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENOENT;
+     }
+ 
+@@ -183,6 +187,7 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
+     del_related_far_hash(gtp, pdr);
+     pdr_context_delete(pdr);
+     rcu_read_unlock();
++    rtnl_unlock();
+ 
+     return 0;
+ }  
+@@ -309,7 +314,11 @@ out:
+ 
+ int find_qer_id_in_pdr(struct pdr *pdr, u32 qer_id)
+ {
+-    int i = 0;
++    u32 i;
++
++    if (!pdr || !pdr->qer_ids)
++        return 0;
++
+     for (i = 0; i < pdr->qer_num; i++) {
+         if (pdr->qer_ids[i] == qer_id)
+             return 1;
+@@ -317,39 +326,28 @@ int find_qer_id_in_pdr(struct pdr *pdr, u32 qer_id)
+     return 0;
+ }
+ 
+-static void set_pdr_qfi(struct pdr *pdr, struct gtp5g_dev *gtp){
+-    int i;
+-    struct qer *qer;
+-
+-    // TS 38.415 QFI range {0..2^6-1}
+-    for (i = 0; i < pdr->qer_num; i++) {
+-        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+-        if (qer && qer->qfi > 0) {
+-            pdr->qfi = qer->qfi;
+-            break;
+-        }
+-    }
+-}
+ 
+ static int set_pdr_qer_ids(struct pdr *pdr, u32 qer_id)
+ {
+     u32 *new_qer_ids;
++    u32 new_qer_num;
+ 
+     if (find_qer_id_in_pdr(pdr, qer_id))
+         return 0;
+ 
+-    new_qer_ids = kzalloc((++pdr->qer_num) * QER_ID_SIZE, GFP_ATOMIC);
++    new_qer_num = pdr->qer_num + 1;
++    new_qer_ids = kzalloc(new_qer_num * QER_ID_SIZE, GFP_ATOMIC);
+     if (!new_qer_ids)
+         return -ENOMEM;
+-    
++
+     if (pdr->qer_ids) {
+-        memcpy(new_qer_ids, pdr->qer_ids, (pdr->qer_num - 1) * QER_ID_SIZE);
++        memcpy(new_qer_ids, pdr->qer_ids, pdr->qer_num * QER_ID_SIZE);
+         kfree(pdr->qer_ids);
+     }
+ 
+-    new_qer_ids[pdr->qer_num - 1] = qer_id;
++    new_qer_ids[pdr->qer_num] = qer_id;
+     pdr->qer_ids = new_qer_ids;
+-
++    pdr->qer_num = new_qer_num;
+     return 0;
+ }
+ 
+@@ -370,22 +368,24 @@ int find_urr_id_in_pdr(struct pdr *pdr, u32 urr_id)
+ static int set_pdr_urr_ids(struct pdr *pdr, u32 urr_id)
+ {
+     u32 *new_urr_ids;
++    u32 new_urr_num;
+ 
+     if (find_urr_id_in_pdr(pdr, urr_id))
+         return 0;
+ 
+-    new_urr_ids = kzalloc((++pdr->urr_num) * URR_ID_SIZE, GFP_ATOMIC);
++    new_urr_num = pdr->urr_num + 1;
++    new_urr_ids = kzalloc(new_urr_num * URR_ID_SIZE, GFP_ATOMIC);
+     if (!new_urr_ids)
+         return -ENOMEM;
+-    
++
+     if (pdr->urr_ids) {
+-        memcpy(new_urr_ids, pdr->urr_ids, (pdr->urr_num - 1) * URR_ID_SIZE);
++        memcpy(new_urr_ids, pdr->urr_ids, pdr->urr_num * URR_ID_SIZE);
+         kfree(pdr->urr_ids);
+     }
+ 
+-    new_urr_ids[pdr->urr_num - 1] = urr_id;
++    new_urr_ids[pdr->urr_num] = urr_id;
+     pdr->urr_ids = new_urr_ids;
+-
++    pdr->urr_num = new_urr_num;
+     return 0;
+ }
+ 
+@@ -396,8 +396,9 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+     struct nlattr *hdr = nlmsg_attrdata(info->nlhdr, 0);
+     int remaining = nlmsg_attrlen(info->nlhdr, 0);
+     struct far *far;
+-    struct qer *qer;
+-    int i;
++    u32 *old_qer_ids = NULL;
++    u32 old_qer_num = 0;
++    bool qer_ids_replaced = false;
+ 
+     pdr->seid = 0;
+     pdr->ul_dl_gate = 0;
+@@ -441,24 +442,43 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+             *pdr->far_id = nla_get_u32(hdr);
+             break;
+         case GTP5G_PDR_QER_ID:
++            if (!qer_ids_replaced) {
++                old_qer_ids = pdr->qer_ids;
++                old_qer_num = pdr->qer_num;
++                pdr->qer_ids = NULL;
++                pdr->qer_num = 0;
++                qer_ids_replaced = true;
++            }
+             err = set_pdr_qer_ids(pdr, nla_get_u32(hdr));
+             if (err)
+-                return err;
++                goto restore_qer_ids;
+             break;
+         case GTP5G_PDR_PDI:
+             err = parse_pdi(pdr, hdr);
+-            if (err)
++            if (err) {
++                if (qer_ids_replaced)
++                    goto restore_qer_ids;
+                 return err;
++            }
+             break;
+         case GTP5G_PDR_URR_ID:
+             err = set_pdr_urr_ids(pdr, nla_get_u32(hdr));
+-            if (err)
++            if (err) {
++                if (qer_ids_replaced)
++                    goto restore_qer_ids;
+                 return err;
++            }
+             break;
+         }
+         hdr = nla_next(hdr, &remaining);
+     }
+-    
++
++    if (qer_ids_replaced && old_qer_ids) {
++        err = pdr_retire_qer_ids(old_qer_ids);
++        if (err)
++            goto restore_qer_ids;
++    }
++
+     if (!pdr)
+         return -EINVAL;
+ 
+@@ -486,23 +506,8 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+     if (err)
+         return err;
+ 
+-    set_pdr_qfi(pdr, gtp);
+ 
+-    // set qer with bit rate to pdr structure
+-    for (i = 0; i < pdr->qer_num; i++) {
+-        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+-        if (qer && qer->ul_policer!= NULL && qer->dl_policer!= NULL) {
+-            rcu_assign_pointer(pdr->qer_with_rate, qer);
+-        }
+-        // close the uplink gate when one of the QERs referenced by this PDR closes the gate
+-        if (qer && qer->ul_dl_gate & QER_UL_GATE_CLOSE) {
+-            pdr->ul_dl_gate |= QER_UL_GATE_CLOSE;
+-        }  
+-        // close the downlink gate when one of the QERs referenced by this PDR closes the gate
+-        if (qer && qer->ul_dl_gate & QER_DL_GATE_CLOSE) {
+-            pdr->ul_dl_gate |= QER_DL_GATE_CLOSE;
+-        }
+-    }
++    pdr_refresh_qos(pdr, gtp);
+ 
+     if (unix_sock_client_update(pdr, far) < 0)
+         return -EINVAL;
+@@ -511,8 +516,14 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+     pdr_update_hlist_table(pdr, gtp);
+ 
+     return 0;
+-}
+ 
++restore_qer_ids:
++    kfree(pdr->qer_ids);
++    pdr->qer_ids = old_qer_ids;
++    pdr->qer_num = old_qer_num;
++    return err;
++
++}
+ static int parse_pdi(struct pdr *pdr, struct nlattr *a)
+ {
+     struct nlattr *attrs[GTP5G_PDI_ATTR_MAX + 1];
+diff --git a/src/genl/genl_qer.c b/src/genl/genl_qer.c
+index 68c37dbb667a8f8c54e3a8d0a111008587edc079..7846114759f8b05db68577f9080466fc444447c3 100644
+--- a/src/genl/genl_qer.c
++++ b/src/genl/genl_qer.c
+@@ -13,7 +13,7 @@
+ #include <net/netns/generic.h>
+ #include "net.h"
+ 
+-static int qer_fill(struct qer *, struct gtp5g_dev *, struct genl_info *);
++static int qer_fill(struct qer *, struct genl_info *);
+ static int gtp5g_genl_fill_qer(struct sk_buff *, u32, u32, u32, struct qer *);
+ 
+ int gtp5g_genl_add_qer(struct sk_buff *skb, struct genl_info *info)
+@@ -67,11 +67,9 @@ int gtp5g_genl_add_qer(struct sk_buff *skb, struct genl_info *info)
+             err = -EOPNOTSUPP;
+             goto out;
+         }
+-        err = qer_fill(qer, gtp, info);
+-        if (err) {
+-            qer_context_delete(qer);
+-            goto out;
+-        }
++        err = qer_fill(qer, info);
++        if (!err)
++            qer_update(qer, gtp);
+         goto out;
+     }
+ 
+@@ -93,14 +91,14 @@ int gtp5g_genl_add_qer(struct sk_buff *skb, struct genl_info *info)
+ 
+     qer->dev = gtp->dev;
+ 
+-    err = qer_fill(qer, gtp, info);
++    err = qer_fill(qer, info);
+     if (err) {
+         qer_context_delete(qer);
+         goto out;
+     }
+ 
+     qer_append(seid, qer_id, qer, gtp);
+-
++    qer_update(qer, gtp);
+ out:
+     rcu_read_unlock();
+     rtnl_unlock();
+@@ -125,43 +123,39 @@ int gtp5g_genl_del_qer(struct sk_buff *skb, struct genl_info *info)
+     else
+         netnsfd = -1;
+ 
++    rtnl_lock();
+     rcu_read_lock();
+ 
+     gtp = gtp5g_find_dev(sock_net(skb->sk), ifindex, netnsfd);
+     if (!gtp) {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENODEV;
+     }
+ 
+-    if (info->attrs[GTP5G_QER_SEID]) {
++    if (info->attrs[GTP5G_QER_SEID])
+         seid = nla_get_u64(info->attrs[GTP5G_QER_SEID]);
+-    } else {
++    else
+         seid = 0;
+-    }
+ 
+-    if (info->attrs[GTP5G_QER_ID]) {
++    if (info->attrs[GTP5G_QER_ID])
+         qer_id = nla_get_u32(info->attrs[GTP5G_QER_ID]);
+-    } else {
++    else {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENODEV;
+     }
+ 
+     qer = find_qer_by_id(gtp, seid, qer_id);
+     if (!qer) {
+         rcu_read_unlock();
++        rtnl_unlock();
+         return -ENOENT;
+     }
+ 
+-    // free QoS traffic policer 
+-    kfree(qer->ul_policer);
+-    qer->ul_policer = NULL;
+-    kfree(qer->dl_policer);
+-    qer->dl_policer = NULL;
+-    // set related PDR qer_with_rate to NULL
+-    set_pdr_qer_with_rate_null(qer, gtp);
+-
+     qer_context_delete(qer);
+     rcu_read_unlock();
++    rtnl_unlock();
+ 
+     return 0;
+ }
+@@ -290,10 +284,19 @@ u64 concat_bit_rate(u32 highbit, u8 lowbit) {
+     return (highbit << 8) | lowbit;
+ }
+ 
+-static int qer_fill(struct qer *qer, struct gtp5g_dev *gtp, struct genl_info *info)
++static int qer_fill(struct qer *qer, struct genl_info *info)
+ {
+     struct nlattr *mbr_param_attrs[GTP5G_QER_MBR_ATTR_MAX + 1];
+     struct nlattr *gbr_param_attrs[GTP5G_QER_GBR_ATTR_MAX + 1];
++    bool update_ul_mbr = false;
++    bool update_dl_mbr = false;
++    u32 ul_high = 0;
++    u8 ul_low = 0;
++    u32 dl_high = 0;
++    u8 dl_low = 0;
++    u64 ul_mbr = 0;
++    u64 dl_mbr = 0;
++    int err;
+ 
+     qer->id = nla_get_u32(info->attrs[GTP5G_QER_ID]);
+ 
+@@ -312,19 +315,31 @@ static int qer_fill(struct qer *qer, struct gtp5g_dev *gtp, struct genl_info *in
+         !nla_parse_nested(mbr_param_attrs, GTP5G_QER_MBR_ATTR_MAX, info->attrs[GTP5G_QER_MBR], NULL, NULL)) {
+         if (mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32] &&
+             mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]) {
+-            qer->mbr.ul_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32]);
+-            qer->mbr.ul_low  = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]);
+-            qer->ul_mbr = concat_bit_rate(qer->mbr.ul_high, qer->mbr.ul_low);
+-            qer->ul_policer = newTrafficPolicer(qer->ul_mbr);
++            ul_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_UL_HIGH32]);
++            ul_low = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_UL_LOW8]);
++            ul_mbr = concat_bit_rate(ul_high, ul_low);
++            update_ul_mbr = true;
+         }
+         if (mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32] &&
+             mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]) {
+-            qer->mbr.dl_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32]);
+-            qer->mbr.dl_low  = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]);
+-            qer->dl_mbr = concat_bit_rate(qer->mbr.dl_high, qer->mbr.dl_low);
+-            qer->dl_policer = newTrafficPolicer(qer->dl_mbr);
++            dl_high = nla_get_u32(mbr_param_attrs[GTP5G_QER_MBR_DL_HIGH32]);
++            dl_low = nla_get_u8(mbr_param_attrs[GTP5G_QER_MBR_DL_LOW8]);
++            dl_mbr = concat_bit_rate(dl_high, dl_low);
++            update_dl_mbr = true;
+         }
+     }
++    err = qer_update_policers(qer, update_ul_mbr, ul_mbr,
++                              update_dl_mbr, dl_mbr);
++    if (err)
++        return err;
++    if (update_ul_mbr) {
++        qer->mbr.ul_high = ul_high;
++        qer->mbr.ul_low = ul_low;
++    }
++    if (update_dl_mbr) {
++        qer->mbr.dl_high = dl_high;
++        qer->mbr.dl_low = dl_low;
++    }
+ 
+     /* GBR */
+     if (info->attrs[GTP5G_QER_GBR] &&
+@@ -356,8 +371,6 @@ static int qer_fill(struct qer *qer, struct gtp5g_dev *gtp, struct genl_info *in
+     if (info->attrs[GTP5G_QER_RCSR])
+         qer->rcsr = nla_get_u8(info->attrs[GTP5G_QER_RCSR]);
+ 
+-    /* Update PDRs which has not linked to this QER */
+-    qer_update(qer, gtp);
+     return 0;
+ }
+ 
+diff --git a/src/gtpu/encap.c b/src/gtpu/encap.c
+index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a983249ed3 100644
+--- a/src/gtpu/encap.c
++++ b/src/gtpu/encap.c
+@@ -50,6 +50,7 @@ static int unix_sock_send(struct pdr *, struct far *, void *, u32, u32);
+ static int gtp5g_fwd_skb_ipv4(struct sk_buff *, 
+     struct net_device *, struct gtp5g_pktinfo *, 
+     struct pdr *, struct far *);
++static Color police_qos(struct pdr *, u64);
+ 
+ /* When gtp5g newlink, establish the udp tunnel used in N3 interface */
+ struct sock *gtp5g_encap_enable(int fd, int type, struct gtp5g_dev *gtp){
+@@ -882,6 +883,40 @@ out:
+     return rt;
+ }
+ 
++static Color police_qos(struct pdr *pdr, u64 volume)
++{
++    struct qer *qers[2];
++    TrafficPolicer *policer;
++    bool uplink;
++    int i;
++
++    if (!get_qos_enable())
++        return Green;
++
++    if (is_uplink(pdr)) {
++        uplink = true;
++    } else if (is_downlink(pdr)) {
++        uplink = false;
++    } else {
++        return Green;
++    }
++
++    /* A packet rejected at the flow limit must not consume other flows' session budget. */
++    qers[0] = rcu_dereference(pdr->qer_flow);
++    qers[1] = rcu_dereference(pdr->qer_session_ambr);
++    for (i = 0; i < ARRAY_SIZE(qers); i++) {
++        if (!qers[i] || (i == 1 && qers[i] == qers[0]))
++            continue;
++
++        policer = uplink ? rcu_dereference(qers[i]->ul_policer) :
++                           rcu_dereference(qers[i]->dl_policer);
++        if (policer && policePacket(policer, volume) == Red)
++            return Red;
++    }
++
++    return Green;
++}
++
+ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+     unsigned int hdrlen, struct pdr *pdr, struct far *far, u64 *txVol)
+ {
+@@ -895,9 +930,7 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+     int ret;
+     u64 volume, volume_mbqe = 0;
+ 
+-    TrafficPolicer* tp = NULL;
+-    Color color = Green;
+-    struct qer __rcu *qer_with_rate = NULL;
++    Color color;
+     
+     if (!pdr) {
+         GTP5G_ERR(dev, "PDR is NULL\n");
+@@ -907,22 +940,8 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+     if (gtp1->type == GTPV1_MSG_TYPE_TPDU)
+         volume_mbqe = ip4_rm_header(skb, hdrlen);
+ 
+-    qer_with_rate = rcu_dereference(pdr->qer_with_rate);
+-    if (qer_with_rate != NULL){
+-        if (is_uplink(pdr)) {
+-            tp = qer_with_rate->ul_policer;
+-        } else if (is_downlink(pdr)) {
+-            tp = qer_with_rate->dl_policer;
+-        }
+-    }
+-    if (get_qos_enable() && tp != NULL) {
+-        color = policePacket(tp, volume_mbqe);
+-    }
+-    if (color == Red) {
+-        volume = 0;
+-    } else {
+-        volume = volume_mbqe;
+-    }
++    color = police_qos(pdr, volume_mbqe);
++    volume = (color == Red) ? 0 : volume_mbqe;
+ 
+     if (fwd_param) {
+         if ((fwd_policy = fwd_param->fwd_policy))
+@@ -1082,9 +1101,7 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
+     struct forwarding_parameter *fwd_param;
+     u8 pdu_type = PDU_SESSION_INFO_TYPE0;
+ 
+-    TrafficPolicer* tp = NULL;
+-    Color color = Green;
+-    struct qer __rcu *qer_with_rate = NULL;
++    Color color;
+     
+     if (!far) {
+         GTP5G_ERR(dev, "Unknown RAN address\n");
+@@ -1128,22 +1145,8 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
+ 
+     volume_mbqe = ip4_rm_header(skb, 0);
+ 
+-    qer_with_rate = rcu_dereference(pdr->qer_with_rate);
+-    if (qer_with_rate != NULL){
+-        if (is_uplink(pdr)) {
+-            tp = qer_with_rate->ul_policer;
+-        } else if (is_downlink(pdr)) {
+-            tp = qer_with_rate->dl_policer;
+-        }
+-    }
+-    if (get_qos_enable() && tp != NULL) {
+-        color = policePacket(tp, volume_mbqe);
+-    }
+-    if (color == Red) {
+-        volume = 0;
+-    } else {
+-        volume = volume_mbqe;
+-    }
++    color = police_qos(pdr, volume_mbqe);
++    volume = (color == Red) ? 0 : volume_mbqe;
+ 
+     gtp5g_push_header(skb, pktinfo);
+ 
+@@ -1190,7 +1193,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
+     struct far *far;
+     //struct gtp5g_qer *qer;
+     struct iphdr *iph;
+-    struct qer __rcu *qer_with_rate = NULL;
+     u32 mark;
+ 
+     /* Read the IP destination address and resolve the PDR.
+@@ -1226,7 +1228,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
+     //            __func__, __LINE__, qer->id, qer->qfi);
+     //}
+ 
+-    qer_with_rate = rcu_dereference(pdr->qer_with_rate);
+     far = rcu_dereference(pdr->far);
+     if (far) {
+         // One and only one of the DROP, FORW and BUFF flags shall be set to 1.
+diff --git a/src/gtpu/trTCM.c b/src/gtpu/trTCM.c
+index 14b398572925497674aed6e99a8a3a318b131f28..64c921fda7df4af31405d99a4923d5cd78e45a8a 100644
+--- a/src/gtpu/trTCM.c
++++ b/src/gtpu/trTCM.c
+@@ -12,7 +12,7 @@
+ #define BURST_DURATION 200 // ms
+ 
+ TrafficPolicer* newTrafficPolicer(u64 kbitRate) {
+-    TrafficPolicer* p = (TrafficPolicer*)kmalloc(sizeof(TrafficPolicer), GFP_KERNEL);
++    TrafficPolicer* p = (TrafficPolicer*)kmalloc(sizeof(TrafficPolicer), GFP_ATOMIC);
+     if (p == NULL) {
+         GTP5G_ERR(NULL, "traffic policer memory allocation error\n");
+         return NULL;
+diff --git a/src/pfcp/pdr.c b/src/pfcp/pdr.c
+index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..b7dde1f98678aeb9cbd17abdfa71e487b851e33f 100644
+--- a/src/pfcp/pdr.c
++++ b/src/pfcp/pdr.c
+@@ -6,6 +6,7 @@
+ #include "dev.h"
+ #include "link.h"
+ #include "pdr.h"
++#include "qer.h"
+ #include "far.h"
+ #include "gtp.h"
+ #include "genl_pdr.h"
+@@ -93,12 +94,19 @@ static void pdr_context_free(struct rcu_head *head)
+ 
+ void pdr_context_delete(struct pdr *pdr)
+ {
++    struct gtp5g_dev *gtp;
+     struct pdi *pdi;
+     int j;
+ 
+     if (!pdr)
+         return;
+ 
++    gtp = netdev_priv(pdr->dev);
++    del_related_qer_hash(gtp, pdr);
++
++    RCU_INIT_POINTER(pdr->qer_session_ambr, NULL);
++    RCU_INIT_POINTER(pdr->qer_flow, NULL);
++
+     if (!hlist_unhashed(&pdr->hlist_id))
+         hlist_del_rcu(&pdr->hlist_id);
+ 
+@@ -196,6 +204,80 @@ struct pdr *find_pdr_by_id(struct gtp5g_dev *gtp, u64 seid, u16 pdr_id)
+     return NULL;
+ }
+ 
++static bool qer_has_rate(struct qer *qer)
++{
++    return qer != NULL &&
++        (rcu_access_pointer(qer->ul_policer) != NULL ||
++         rcu_access_pointer(qer->dl_policer) != NULL);
++}
++
++struct pdr_qer_ids_rcu {
++    struct rcu_head rcu_head;
++    u32 *ids;
++};
++
++static void pdr_qer_ids_free(struct rcu_head *head)
++{
++    struct pdr_qer_ids_rcu *retired =
++        container_of(head, struct pdr_qer_ids_rcu, rcu_head);
++
++    kfree(retired->ids);
++    kfree(retired);
++}
++
++int pdr_retire_qer_ids(u32 *ids)
++{
++    struct pdr_qer_ids_rcu *retired;
++
++    if (!ids)
++        return 0;
++
++    retired = kzalloc(sizeof(*retired), GFP_ATOMIC);
++    if (!retired)
++        return -ENOMEM;
++
++    retired->ids = ids;
++    call_rcu(&retired->rcu_head, pdr_qer_ids_free);
++    return 0;
++}
++
++void pdr_refresh_qos(struct pdr *pdr, struct gtp5g_dev *gtp)
++{
++    struct qer *qer;
++    u32 i;
++
++    if (!pdr || !gtp)
++        return;
++
++    RCU_INIT_POINTER(pdr->qer_session_ambr, NULL);
++    RCU_INIT_POINTER(pdr->qer_flow, NULL);
++    pdr->qfi = 0;
++    pdr->ul_dl_gate = 0;
++    if (!pdr->qer_ids)
++        return;
++
++    for (i = 0; i < pdr->qer_num; i++) {
++        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
++        if (!qer)
++            continue;
++
++        if (qer->qfi > 0) {
++            if (pdr->qfi == 0)
++                pdr->qfi = qer->qfi;
++            if (!rcu_access_pointer(pdr->qer_flow) && qer_has_rate(qer))
++                rcu_assign_pointer(pdr->qer_flow, qer);
++        } else if (!rcu_access_pointer(pdr->qer_session_ambr) &&
++                   qer_has_rate(qer)) {
++            rcu_assign_pointer(pdr->qer_session_ambr, qer);
++        }
++
++        if (qer->ul_dl_gate & QER_UL_GATE_CLOSE)
++            pdr->ul_dl_gate |= QER_UL_GATE_CLOSE;
++        if (qer->ul_dl_gate & QER_DL_GATE_CLOSE)
++            pdr->ul_dl_gate |= QER_DL_GATE_CLOSE;
++    }
++}
++
+ /* Note: ipv4_match is now an inline function in framed_route.h */
+ 
+ static bool ports_match(const struct range *match_list, int list_len, __be16 port)
+diff --git a/src/pfcp/qer.c b/src/pfcp/qer.c
+index 0c7b711d26a3ad6ea57209ac1a592e0b66cf24d5..326b94b8078ceab305ee88aefd2ea51829624bac 100644
+--- a/src/pfcp/qer.c
++++ b/src/pfcp/qer.c
+@@ -7,6 +7,58 @@
+ #include "seid.h"
+ #include "hash.h"
+ 
++static void qer_policer_free(struct rcu_head *head)
++{
++    TrafficPolicer *policer = container_of(head, TrafficPolicer, rcu_head);
++
++    kfree(policer);
++}
++
++static void qer_replace_policer(TrafficPolicer __rcu **slot,
++                                TrafficPolicer *replacement)
++{
++    TrafficPolicer *old = rcu_dereference(*slot);
++
++    rcu_assign_pointer(*slot, replacement);
++    if (old)
++        call_rcu(&old->rcu_head, qer_policer_free);
++}
++
++int qer_update_policers(struct qer *qer, bool update_ul, u64 ul_mbr,
++                        bool update_dl, u64 dl_mbr)
++{
++    TrafficPolicer *ul_policer = NULL;
++    TrafficPolicer *dl_policer = NULL;
++
++    if (!qer)
++        return -EINVAL;
++
++    if (update_ul && ul_mbr) {
++        ul_policer = newTrafficPolicer(ul_mbr);
++        if (!ul_policer)
++            return -ENOMEM;
++    }
++    if (update_dl && dl_mbr) {
++        dl_policer = newTrafficPolicer(dl_mbr);
++        if (!dl_policer) {
++            kfree(ul_policer);
++            return -ENOMEM;
++        }
++    }
++
++    if (update_ul) {
++        qer->ul_mbr = ul_mbr;
++        qer_replace_policer(&qer->ul_policer, ul_policer);
++    }
++    if (update_dl) {
++        qer->dl_mbr = dl_mbr;
++        qer_replace_policer(&qer->dl_policer, dl_policer);
++    }
++
++    return 0;
++}
++
++
+ static void seid_qer_id_to_hex_str(u64 seid_int, u32 qer_id, char *buff)
+ {
+     seid_and_u32id_to_hex_str(seid_int, qer_id, buff);
+@@ -15,16 +67,22 @@ static void seid_qer_id_to_hex_str(u64 seid_int, u32 qer_id, char *buff)
+ static void qer_context_free(struct rcu_head *head)
+ {
+     struct qer *qer = container_of(head, struct qer, rcu_head);
++    TrafficPolicer *ul_policer;
++    TrafficPolicer *dl_policer;
+ 
+     if (!qer)
+         return;
+ 
++    ul_policer = rcu_access_pointer(qer->ul_policer);
++    dl_policer = rcu_access_pointer(qer->dl_policer);
++    kfree(ul_policer);
++    kfree(dl_policer);
+     kfree(qer);
+ }
+ 
+ void qer_context_delete(struct qer *qer)
+ {
+-    struct gtp5g_dev *gtp = netdev_priv(qer->dev);
++    struct gtp5g_dev *gtp;
+     struct hlist_head *head;
+     struct pdr_node *pdr_node;
+     char seid_qer_id_hexstr[SEID_U32ID_HEX_STR_LEN] = {0};
+@@ -32,8 +90,12 @@ void qer_context_delete(struct qer *qer)
+     if (!qer)
+         return;
+ 
++    gtp = netdev_priv(qer->dev);
++
+     if (!hlist_unhashed(&qer->hlist_id))
+         hlist_del_rcu(&qer->hlist_id);
++    rcu_read_lock();
++    pdr_clear_qer_refs(qer, gtp);
+ 
+     seid_qer_id_to_hex_str(qer->seid, qer->id, seid_qer_id_hexstr);
+     head = &gtp->related_qer_hash[str_hashfn(seid_qer_id_hexstr) % gtp->hash_size];
+@@ -43,6 +105,7 @@ void qer_context_delete(struct qer *qer)
+             unix_sock_client_delete(pdr_node->pdr);
+         }
+     }
++    rcu_read_unlock();
+ 
+     call_rcu(&qer->rcu_head, qer_context_free);
+ }
+@@ -73,6 +136,7 @@ void qer_update(struct qer *qer, struct gtp5g_dev *gtp)
+     head = &gtp->related_qer_hash[str_hashfn(seid_qer_id_hexstr) % gtp->hash_size];
+     hlist_for_each_entry_rcu(pdr_node, head, hlist) {
+         if (pdr_node->pdr != NULL && find_qer_id_in_pdr(pdr_node->pdr, qer->id)) {
++            pdr_refresh_qos(pdr_node->pdr, gtp);
+             unix_sock_client_update(pdr_node->pdr, rcu_dereference(pdr_node->pdr->far));
+         }
+     }
+@@ -110,27 +174,19 @@ int qer_get_pdr_ids(u16 *ids, int n, struct qer *qer, struct gtp5g_dev *gtp)
+ 
+ void del_related_qer_hash(struct gtp5g_dev *gtp, struct pdr *pdr)
+ {
+-    u32 i, j;
+-    struct pdr_node *pdr_node = NULL ;
+-    struct pdr_node *to_be_del = NULL ;
+-    char seid_qer_id_hexstr[SEID_U32ID_HEX_STR_LEN] = {0};
++    u32 i;
++    struct pdr_node *pdr_node;
++    struct hlist_node *tmp;
+ 
+-    for (j = 0; j < pdr->qer_num; j++) {
+-        to_be_del = NULL;
+-        seid_qer_id_to_hex_str(pdr->seid, pdr->qer_ids[j], seid_qer_id_hexstr);
+-        i = str_hashfn(seid_qer_id_hexstr) % gtp->hash_size;
+-        hlist_for_each_entry_rcu(pdr_node, &gtp->related_qer_hash[i], hlist) {
++    for (i = 0; i < gtp->hash_size; i++) {
++        hlist_for_each_entry_safe(pdr_node, tmp, &gtp->related_qer_hash[i], hlist) {
+             if (pdr_node->pdr != NULL &&
+                 pdr_node->pdr->seid == pdr->seid &&
+                 pdr_node->pdr->id == pdr->id) {
+-                to_be_del = pdr_node;
+-                break;
++                hlist_del(&pdr_node->hlist);
++                kfree(pdr_node);
+             }
+         }
+-        if (to_be_del){
+-            hlist_del(&to_be_del->hlist);
+-            kfree(to_be_del);
+-        }
+     }
+ }
+ 
+@@ -160,19 +216,26 @@ int qer_set_pdr(struct pdr *pdr, struct gtp5g_dev *gtp)
+     return 0;
+ }
+ 
+-void set_pdr_qer_with_rate_null(struct qer *qer_with_rate, struct gtp5g_dev *gtp)
++void pdr_clear_qer_refs(struct qer *qer, struct gtp5g_dev *gtp)
+ {
+     char seid_qer_id_hexstr[SEID_U32ID_HEX_STR_LEN] = {0};
+     struct hlist_head *head;
+     struct pdr_node *pdr_node;
+     struct pdr *pdr;
+ 
+-    seid_qer_id_to_hex_str(qer_with_rate->seid, qer_with_rate->id, seid_qer_id_hexstr);
++    if (!qer)
++        return;
++
++    seid_qer_id_to_hex_str(qer->seid, qer->id, seid_qer_id_hexstr);
+     head = &gtp->related_qer_hash[str_hashfn(seid_qer_id_hexstr) % gtp->hash_size];
+     hlist_for_each_entry_rcu(pdr_node, head, hlist) {
+         pdr = pdr_node->pdr;
+         if (pdr != NULL) {
+-            rcu_assign_pointer(pdr->qer_with_rate, NULL);
++            if (rcu_access_pointer(pdr->qer_session_ambr) == qer)
++                RCU_INIT_POINTER(pdr->qer_session_ambr, NULL);
++            if (rcu_access_pointer(pdr->qer_flow) == qer)
++                RCU_INIT_POINTER(pdr->qer_flow, NULL);
++            pdr_refresh_qos(pdr, gtp);
+         }
+     }
+ }
+\ No newline at end of file

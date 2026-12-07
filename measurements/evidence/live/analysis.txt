@@ -1,0 +1,6 @@
+Receiver application bytes: 55050000; monitored URR bytes: 52429208; UDR remaining bytes: 0.
+10 Mbps: PFCP acknowledgement 5.067 ms; first qualifying receiver interval ends within 2.734 s of report.
+1 Mbps: PFCP acknowledgement 4.461 ms; first qualifying receiver interval ends within 2.967 s of report.
+2 to 8 s median receiver: 20.005 Mbps.
+15 to 25 s median receiver: 9.998 Mbps.
+38 to 47 s median receiver: 0.999 Mbps.

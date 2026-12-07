@@ -1,0 +1,14 @@
+10 Mbps UL/DL: NAS+NGAP request #115, NGAP response #116, NAS complete #119, session 4, SEID/QER (1, 1)
+1 Mbps UL/DL: NAS+NGAP request #418, NGAP response #419, NAS complete #424, session 4, SEID/QER (1, 1)
+Receiver medians (Mbps): 20.00, 10.00, 1.00
+Receiver application bytes: 55050000; monitored URR bytes: 52429208; UDR remaining bytes: 0.
+10 Mbps: PFCP acknowledgement 5.067 ms; first qualifying receiver interval ends within 2.734 s of report.
+1 Mbps: PFCP acknowledgement 4.461 ms; first qualifying receiver interval ends within 2.967 s of report.
+2 to 8 s median receiver: 20.005 Mbps.
+15 to 25 s median receiver: 9.998 Mbps.
+38 to 47 s median receiver: 0.999 Mbps.
+Receiver application bytes: 1000800; monitored URR bytes: 1001135; UDR remaining bytes: 51427665.
+URR minus application: +335 bytes (+0.03347%); UDR debit: 1001135 bytes.
+partial: initial=52428800 threshold=0 TERMR=1001135 UDR=51427665 reconnect=51427665
+crossed: initial=51427665 threshold=25214408 TERMR=7653930 UDR=18559327 reconnect=18559327
+regression: receiver median Mbps = 20.00, 10.00, 1.00

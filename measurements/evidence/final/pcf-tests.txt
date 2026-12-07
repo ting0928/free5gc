@@ -1,0 +1,2 @@
+ok  	github.com/free5gc/pcf/pkg/factory	0.010s
+ok  	github.com/free5gc/pcf/internal/sbi/processor	0.019s

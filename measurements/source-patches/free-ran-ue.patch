@@ -1,0 +1,1483 @@
+diff --git a/constant/const.go b/constant/const.go
+index 87f7c5596205ca9241852fded37425fa6a0cc8eb..ff8ccc893f946a6c50d54e83d9794aebd496be5f 100644
+--- a/constant/const.go
++++ b/constant/const.go
+@@ -26,7 +26,6 @@ const (
+ // between RAN and UE
+ const (
+ 	UE_DATA_PLANE_INITIAL_PACKET = "initial packet"
+-	UE_TUNNEL_UPDATE             = "tunnel update"
+ 	UE_IMSI_PREFIX               = "imsi-"
+ )
+ 
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index f3375504e44088f97a683c5e432dbd214b8a0f5c..1e2c4354f8c2e9dda49dc12b2449f5d80ea028db 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"net"
+ 	"net/http"
+ 	"strconv"
+@@ -17,6 +18,7 @@ import (
+ 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/logger"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
+ 	"github.com/free-ran-ue/util"
+ 	nasMessage "github.com/free5gc/nas/message"
+ 	"github.com/free5gc/ngap/ie"
+@@ -516,10 +518,12 @@ func (g *Gnb) setupN1(ranUe *RanUe) error {
+ 	if err != nil {
+ 		return fmt.Errorf("error allocate dl teid: %v", err)
+ 	}
++	ranUe.BeginPduSessionEstablishment(constant.PDU_SESSION_ID)
+ 	ranUe.SetDlTeid(dlTeid)
+ 	if err := g.processUePduSessionEstablishment(ranUe); err != nil {
+ 		return err
+ 	}
++	ranUe.EstablishPduSession(constant.PDU_SESSION_ID)
+ 
+ 	g.dlTeidToUe.Store(hex.EncodeToString(ranUe.GetDlTeid()), ranUe)
+ 	g.GtpLog.Debugf("Stored RAN UE %s with DL TEID %s to dlTeidToUe", ranUe.GetMobileIdentityIMSI(), hex.EncodeToString(ranUe.GetDlTeid()))
+@@ -618,6 +622,7 @@ func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
+ 			g.RanLog.Errorf("Error closing UE connection: %v", err)
+ 		}
+ 		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
++		ranUe.ReleaseAllPduSessions()
+ 		if err := ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator); err != nil {
+ 			g.RanLog.Errorf("Error releasing RAN UE: %v", err)
+ 		}
+@@ -740,7 +745,7 @@ func (g *Gnb) relayUplinkNas(ranUe *RanUe, label string) error {
+ 	buf := make([]byte, 1024)
+ 	n, err := ranUe.GetN1Conn().Read(buf)
+ 	if err != nil {
+-		return fmt.Errorf("error receive %s from UE: %v", label, err)
++		return fmt.Errorf("error receive %s from UE: %w", label, err)
+ 	}
+ 	g.NasLog.Tracef("Received %d bytes of %s from UE", n, label)
+ 	g.NasLog.Debugf("Receive %s from UE", label)
+@@ -757,6 +762,29 @@ func (g *Gnb) relayUplinkNas(ranUe *RanUe, label string) error {
+ 	g.NgapLog.Debugf("Sent %s to AMF as uplink NAS transport", label)
+ 	return nil
+ }
++func (g *Gnb) relayFramedUplinkNas(ranUe *RanUe, label string) error {
++	frame, err := n1.ReadFrame(ranUe.GetN1Conn())
++	if err != nil {
++		return fmt.Errorf("error receive %s from UE: %w", label, err)
++	}
++	if frame.Type != n1.FrameTypeNAS {
++		return fmt.Errorf("error receive %s from UE: frame type %d is not NAS", label, frame.Type)
++	}
++	g.NasLog.Tracef("Received %d bytes of %s from UE", len(frame.Payload), label)
++	g.NasLog.Debugf("Receive %s from UE", label)
++
++	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, frame.Payload, g.gnbId)
++	if err != nil {
++		return fmt.Errorf("error get uplink nas transport: %v", err)
++	}
++	g.NgapLog.Tracef("Get uplink NAS transport: %+v", uplinkNasTransport)
++
++	if _, err := g.n2Conn.Write(uplinkNasTransport); err != nil {
++		return fmt.Errorf("error send uplink nas transport to AMF: %v", err)
++	}
++	g.NgapLog.Debugf("Sent %s to AMF as uplink NAS transport", label)
++	return nil
++}
+ 
+ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.RanLog.Infoln("Processing UE initialization")
+@@ -874,17 +902,26 @@ func (g *Gnb) processUePduSessionModifyIndication(ranUe *RanUe) error {
+ func (g *Gnb) processUeDeRegistration(ranUe *RanUe) error {
+ 	g.RanLog.Infoln("Waiting for UE to deregister")
+ 
+-	// receive ue deregistration request from UE and send to AMF
+-	if err := g.relayUplinkNas(ranUe, "UE Deregistration Request"); err != nil {
++	done := make(chan error, 1)
++	go func() {
++		for {
++			if err := g.relayFramedUplinkNas(ranUe, "active UE NAS"); err != nil {
++				done <- err
++				return
++			}
++		}
++	}()
++	select {
++	case <-ranUe.GetUeContextReleaseCompleteChan():
++		return nil
++	case err := <-done:
++		ranUe.ReleaseAllPduSessions()
++		// The UE can close N1 after Deregistration Accept but before the AMF releases N2.
++		if errors.Is(err, io.EOF) {
++			return util.WaitComplete(ranUe.GetUeContextReleaseCompleteChan(), 10*time.Second)
++		}
+ 		return err
+ 	}
+-
+-	// wait dispatcher to receive ue deregistration accept from AMF
+-	if err := util.WaitComplete(ranUe.GetUeContextReleaseCompleteChan(), 10*time.Second); err != nil {
+-		return fmt.Errorf("error waiting for ue context release to complete: %v", err)
+-	}
+-	g.RanLog.Infoln("UE deregistration complete")
+-	return nil
+ }
+ 
+ func (g *Gnb) xnPduSessionResourceSetupRequestTransfer(imsi string, ngapPduSessionResourceSetupRequestRaw []byte) (ie.QosFlowPerTNLInformationItem, error) {
+diff --git a/gnb/ngapBuilder.go b/gnb/ngapBuilder.go
+index 91a8e1082140f732d6fe74356801b7d8990541cc..0875b696a10ce480f4ec7d4a9bb8d3fb17116584 100644
+--- a/gnb/ngapBuilder.go
++++ b/gnb/ngapBuilder.go
+@@ -337,3 +337,53 @@ func buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pdu
+ func getPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pduSessionId int64, pduSessionResourceModifyIndicationTransferMessage []byte) ([]byte, error) {
+ 	return buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId, pduSessionId, pduSessionResourceModifyIndicationTransferMessage).MarshalBinary()
+ }
++
++func getPduSessionResourceModifyResponseTransfer() ([]byte, error) {
++	transfer := ie.PDUSessionResourceModifyResponseTransfer{}
++	encodedTransfer, err := ie.MarshalBinary(&transfer)
++	if err != nil {
++		return nil, fmt.Errorf("error marshal pdu session resource modify response transfer: %v", err)
++	}
++	return encodedTransfer, nil
++}
++
++func getPduSessionResourceModifyUnsuccessfulTransfer() ([]byte, error) {
++	transfer := ie.PDUSessionResourceModifyUnsuccessfulTransfer{
++		Cause: &ie.Cause{
++			Choice: &ie.CauseProtocol{
++				Value: ie.CauseProtocolPresentSemanticError,
++			},
++		},
++	}
++	encodedTransfer, err := ie.MarshalBinary(&transfer)
++	if err != nil {
++		return nil, fmt.Errorf("error marshal pdu session resource modify unsuccessful transfer: %v", err)
++	}
++	return encodedTransfer, nil
++}
++
++func buildPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId int64, modifiedItems []ie.PDUSessionResourceModifyItemModRes, failedItems []ie.PDUSessionResourceFailedToModifyItemModRes) *message.PDUSessionResourceModifyResponse {
++	response := &message.PDUSessionResourceModifyResponse{
++		AMFUENGAPID: &ie.AMFUENGAPID{
++			Value: amfUeNgapId,
++		},
++		RANUENGAPID: &ie.RANUENGAPID{
++			Value: ranUeNgapId,
++		},
++	}
++	if len(modifiedItems) > 0 {
++		response.PDUSessionResourceModifyListModRes = &ie.PDUSessionResourceModifyListModRes{
++			List: modifiedItems,
++		}
++	}
++	if len(failedItems) > 0 {
++		response.PDUSessionResourceFailedToModifyListModRes = &ie.PDUSessionResourceFailedToModifyListModRes{
++			List: failedItems,
++		}
++	}
++	return response
++}
++
++func getPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId int64, modifiedItems []ie.PDUSessionResourceModifyItemModRes, failedItems []ie.PDUSessionResourceFailedToModifyItemModRes) ([]byte, error) {
++	return buildPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId, modifiedItems, failedItems).MarshalBinary()
++}
+diff --git a/gnb/ngapDispatcher.go b/gnb/ngapDispatcher.go
+index a81b3b712c5e6273092afe4fc155b33f2408d5ef..554877d37e14ef0f5ee3458a9cae54aec716183b 100644
+--- a/gnb/ngapDispatcher.go
++++ b/gnb/ngapDispatcher.go
+@@ -2,12 +2,15 @@ package gnb
+ 
+ import (
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"strings"
+ 
+ 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
+ 	"github.com/free-ran-ue/util"
++	"github.com/free5gc/ngap/aper"
+ 	"github.com/free5gc/ngap/ie"
+ 	"github.com/free5gc/ngap/message"
+ )
+@@ -53,6 +56,9 @@ func (d *ngapDispatcher) dispatch(g *Gnb, ngapRaw []byte) {
+ 	case *message.PDUSessionResourceSetupRequest:
+ 		g.NgapLog.Debugln("Processing NGAP PDU Session Resource Setup")
+ 		d.pduSessionResourceSetupProcessor(g, msg, ngapRaw)
++	case *message.PDUSessionResourceModifyRequest:
++		g.NgapLog.Debugln("Processing NGAP PDU Session Resource Modify Request")
++		d.pduSessionResourceModifyRequestProcessor(g, msg)
+ 	case *message.UEContextReleaseCommand:
+ 		g.NgapLog.Debugln("Processing NGAP UE Context Release")
+ 		d.ueContextReleaseProcessor(g, msg)
+@@ -88,13 +94,26 @@ func (d *ngapDispatcher) downLinkNASTransportProcessor(g *Gnb, msg *message.Down
+ 		ranUe.SetAmfUeId(amfUeNgapId)
+ 	}
+ 
+-	n, err := ranUe.GetN1Conn().Write(downLinkNASTransportMessage)
+-	if err != nil {
+-		g.NgapLog.Errorf("Error send downlink NAS transport message to UE: %v", err)
+-		return
++	if ranUe.IsPduSessionPostEstablishment(constant.PDU_SESSION_ID) {
++		if err := ranUe.WriteN1Frame(n1.Frame{
++			Type:    n1.FrameTypeNAS,
++			Payload: downLinkNASTransportMessage,
++		}); err != nil {
++			g.NgapLog.Errorf("Error send downlink NAS transport message to UE: %v", err)
++			return
++		}
++	} else {
++		n, err := ranUe.GetN1Conn().Write(downLinkNASTransportMessage)
++		if err != nil {
++			g.NgapLog.Errorf("Error send downlink NAS transport message to UE: %v", err)
++			return
++		}
++		if n != len(downLinkNASTransportMessage) {
++			g.NgapLog.Errorf("Error send downlink NAS transport message to UE: %v", io.ErrShortWrite)
++			return
++		}
+ 	}
+-	g.NgapLog.Tracef("Sent %d bytes of downlink NAS transport message to UE", n)
+-	g.NgapLog.Debugf("Send downlink NAS transport message to UE %s", ranUe.GetMobileIdentityIMSI())
++	g.NgapLog.Debugf("Sent %d bytes of downlink NAS transport message to UE", len(downLinkNASTransportMessage))
+ }
+ 
+ func (d *ngapDispatcher) initialContextSetupProcessor(g *Gnb, msg *message.InitialContextSetupRequest) {
+@@ -243,6 +262,168 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, msg *message.P
+ 	util.SignalComplete(ranUe.GetPduSessionEstablishmentCompleteChan())
+ }
+ 
++type pduSessionResourceModifyRequestItem struct {
++	pduSessionID int64
++	nasPdu       []byte
++	uplinkBps    int64
++	downlinkBps  int64
++}
++
++func decodePduSessionResourceModifyRequestItem(item ie.PDUSessionResourceModifyItemModReq) (pduSessionResourceModifyRequestItem, error) {
++	if item.PDUSessionID == nil {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("missing PDU session ID")
++	}
++	if item.PDUSessionResourceModifyRequestTransfer == nil {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("missing PDU session resource modify request transfer")
++	}
++
++	var transfer ie.PDUSessionResourceModifyRequestTransfer
++	if err := ie.UnmarshalBinary(*item.PDUSessionResourceModifyRequestTransfer, &transfer); err != nil {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("decode PDU session resource modify request transfer: %w", err)
++	}
++	if transfer.ProtocolIEs == nil || len(transfer.ProtocolIEs.List) != 1 {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("unsupported PDU session resource modify request transfer")
++	}
++
++	transferIEs := transfer.ProtocolIEs.List[0]
++	if transferIEs.PDUSessionAggregateMaximumBitRate == nil ||
++		transferIEs.ULNGUUPTNLModifyList != nil ||
++		transferIEs.NetworkInstance != nil ||
++		transferIEs.QosFlowAddOrModifyRequestList != nil ||
++		transferIEs.QosFlowToReleaseList != nil ||
++		transferIEs.AdditionalULNGUUPTNLInformation != nil ||
++		transferIEs.CommonNetworkInstance != nil ||
++		transferIEs.AdditionalRedundantULNGUUPTNLInformation != nil ||
++		transferIEs.RedundantCommonNetworkInstance != nil ||
++		transferIEs.RedundantULNGUUPTNLInformation != nil ||
++		transferIEs.SecurityIndication != nil ||
++		transferIEs.MBSSessionSetuporModifyRequestList != nil ||
++		transferIEs.MBSSessionToReleaseList != nil {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("unsupported PDU session resource modify request transfer")
++	}
++
++	ambr := transferIEs.PDUSessionAggregateMaximumBitRate
++	if ambr.PDUSessionAggregateMaximumBitRateUL == nil || ambr.PDUSessionAggregateMaximumBitRateDL == nil {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("PDU session aggregate maximum bit rate is incomplete")
++	}
++
++	request := pduSessionResourceModifyRequestItem{
++		pduSessionID: item.PDUSessionID.Value,
++		uplinkBps:    ambr.PDUSessionAggregateMaximumBitRateUL.Value,
++		downlinkBps:  ambr.PDUSessionAggregateMaximumBitRateDL.Value,
++	}
++	if item.NASPDU != nil {
++		request.nasPdu = make([]byte, len(item.NASPDU.Value))
++		copy(request.nasPdu, item.NASPDU.Value)
++	}
++	return request, nil
++}
++
++func applyPduSessionResourceModifyRequestItem(ranUe *RanUe, item ie.PDUSessionResourceModifyItemModReq) (pduSessionResourceModifyRequestItem, error) {
++	request, err := decodePduSessionResourceModifyRequestItem(item)
++	if err != nil {
++		return pduSessionResourceModifyRequestItem{}, err
++	}
++	if !ranUe.IsPduSessionEstablished(request.pduSessionID) {
++		return pduSessionResourceModifyRequestItem{}, fmt.Errorf("PDU session %d is not established", request.pduSessionID)
++	}
++
++	if request.nasPdu != nil {
++		if ranUe.GetN1Conn() == nil {
++			return pduSessionResourceModifyRequestItem{}, fmt.Errorf("N1 connection is unavailable")
++		}
++		if err := ranUe.WriteN1Frame(n1.Frame{
++			Type:    n1.FrameTypeNAS,
++			Payload: request.nasPdu,
++		}); err != nil {
++			return pduSessionResourceModifyRequestItem{}, fmt.Errorf("send NASPDU to UE: %w", err)
++		}
++	}
++
++	ranUe.SetPduSessionAmbr(request.pduSessionID, request.uplinkBps, request.downlinkBps)
++	return request, nil
++}
++
++func (d *ngapDispatcher) pduSessionResourceModifyRequestProcessor(g *Gnb, msg *message.PDUSessionResourceModifyRequest) {
++	if msg.AMFUENGAPID == nil || msg.RANUENGAPID == nil || msg.PDUSessionResourceModifyListModReq == nil {
++		g.NgapLog.Errorf("Error pdu session resource modify request: missing mandatory IE")
++		return
++	}
++
++	amfUeNgapId := msg.AMFUENGAPID.Value
++	ranUeNgapId := msg.RANUENGAPID.Value
++	ueValue, exist := g.ranUeConns.Load(ranUeNgapId)
++	if !exist {
++		g.NgapLog.Errorf("Error pdu session resource modify request: Ran UE with ranUeNgapId %d not found", ranUeNgapId)
++		return
++	}
++	ranUe := ueValue.(*RanUe)
++	if ranUe.GetAmfUeId() != amfUeNgapId {
++		g.NgapLog.Errorf("Error pdu session resource modify request: Ran UE with ranUeNgapId %d has amfUeNgapId %d, expected %d", ranUeNgapId, ranUe.GetAmfUeId(), amfUeNgapId)
++		return
++	}
++
++	responseTransfer, err := getPduSessionResourceModifyResponseTransfer()
++	if err != nil {
++		g.NgapLog.Errorf("Error build pdu session resource modify response transfer: %v", err)
++		return
++	}
++	unsuccessfulTransfer, err := getPduSessionResourceModifyUnsuccessfulTransfer()
++	if err != nil {
++		g.NgapLog.Errorf("Error build pdu session resource modify unsuccessful transfer: %v", err)
++		return
++	}
++	responseTransferOctets := aper.OctetString(responseTransfer)
++	unsuccessfulTransferOctets := aper.OctetString(unsuccessfulTransfer)
++
++	modifiedItems := make([]ie.PDUSessionResourceModifyItemModRes, 0, len(msg.PDUSessionResourceModifyListModReq.List))
++	failedItems := make([]ie.PDUSessionResourceFailedToModifyItemModRes, 0)
++	for _, item := range msg.PDUSessionResourceModifyListModReq.List {
++		if item.PDUSessionID == nil {
++			g.NgapLog.Warnf("Rejecting PDU session resource modify item without PDU session ID for ranUeNgapId %d", ranUeNgapId)
++			continue
++		}
++		request, err := applyPduSessionResourceModifyRequestItem(ranUe, item)
++		if err != nil {
++			g.NgapLog.Warnf("Rejecting PDU session resource modify for amfUeNgapId %d ranUeNgapId %d pduSessionId %d: %v", amfUeNgapId, ranUeNgapId, item.PDUSessionID.Value, err)
++			failedItems = append(failedItems, ie.PDUSessionResourceFailedToModifyItemModRes{
++				PDUSessionID: &ie.PDUSessionID{
++					Value: item.PDUSessionID.Value,
++				},
++				PDUSessionResourceModifyUnsuccessfulTransfer: &unsuccessfulTransferOctets,
++			})
++			continue
++		}
++
++		g.NgapLog.Infof("Applied PDU session AMBR amfUeNgapId %d ranUeNgapId %d pduSessionId %d ul=%d bps dl=%d bps", amfUeNgapId, ranUeNgapId, request.pduSessionID, request.uplinkBps, request.downlinkBps)
++		modifiedItems = append(modifiedItems, ie.PDUSessionResourceModifyItemModRes{
++			PDUSessionID: &ie.PDUSessionID{
++				Value: request.pduSessionID,
++			},
++			PDUSessionResourceModifyResponseTransfer: &responseTransferOctets,
++		})
++	}
++
++	if len(modifiedItems) == 0 && len(failedItems) == 0 {
++		return
++	}
++	response, err := getPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId, modifiedItems, failedItems)
++	if err != nil {
++		g.NgapLog.Errorf("Error build pdu session resource modify response: %v", err)
++		return
++	}
++	n, err := g.n2Conn.Write(response)
++	if err != nil {
++		g.NgapLog.Errorf("Error send pdu session resource modify response to AMF: %v", err)
++		return
++	}
++	if n != len(response) {
++		g.NgapLog.Errorf("Error send pdu session resource modify response to AMF: %v", io.ErrShortWrite)
++		return
++	}
++	g.NgapLog.Tracef("Sent %d bytes of pdu session resource modify response to AMF for amfUeNgapId %d ranUeNgapId %d", n, amfUeNgapId, ranUeNgapId)
++}
++
+ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContextReleaseCommand) {
+ 	if msg.UENGAPIDs == nil {
+ 		g.NgapLog.Errorf("Error ue context release: missing mandatory IE")
+@@ -282,6 +463,7 @@ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, msg *message.UEContex
+ 	}
+ 	g.NgapLog.Tracef("Sent %d bytes of ngap ue context release complete message to AMF", n)
+ 	g.NgapLog.Debugln("Send ngap ue context release complete message to AMF")
++	ranUe.ReleaseAllPduSessions()
+ 
+ 	util.SignalComplete(ranUe.GetUeContextReleaseCompleteChan())
+ }
+@@ -325,14 +507,12 @@ func (d *ngapDispatcher) pduSessionResourceModifyIndicationProcessor(g *Gnb, msg
+ 	}
+ 
+ 	// send modify message to UE
+-	modifyMessage := []byte(constant.UE_TUNNEL_UPDATE)
+-
+-	n, err := ranUe.GetN1Conn().Write(modifyMessage)
+-	if err != nil {
++	if err := ranUe.WriteN1Frame(n1.Frame{
++		Type: n1.FrameTypeTunnelUpdate,
++	}); err != nil {
+ 		g.NgapLog.Errorf("Error send modify message to UE: %v", err)
+ 		return
+ 	}
+-	g.NgapLog.Tracef("Sent %d bytes of modify message to UE", n)
+ 	g.NgapLog.Debugln("Send Modify Message to UE")
+ 
+ 	// update ranUe NRDC status
+diff --git a/gnb/ranUe.go b/gnb/ranUe.go
+index 6bc8e0a1254c7c2b85aa2b17f1f4c7037f298722..3d374578e785b02ae66f92da680ce89460468e81 100644
+--- a/gnb/ranUe.go
++++ b/gnb/ranUe.go
+@@ -7,6 +7,7 @@ import (
+ 	"sync"
+ 
+ 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
+ 	"github.com/free5gc/nas/ie"
+ )
+ 
+@@ -43,6 +44,23 @@ func (g *RanUeNgapIdGenerator) ReleaseRanUeId(ranUeId int64) {
+ 	g.usedRanUeIds.Delete(ranUeId)
+ }
+ 
++type PduSessionState uint8
++
++const (
++	PduSessionStatePending PduSessionState = iota
++	PduSessionStateEstablished
++	PduSessionStateReleased
++)
++
++type PduSessionAmbr struct {
++	UplinkBps   int64
++	DownlinkBps int64
++}
++
++type pduSession struct {
++	state PduSessionState
++}
++
+ type RanUe struct {
+ 	amfUeNgapId int64
+ 	ranUeNgapId int64
+@@ -52,7 +70,14 @@ type RanUe struct {
+ 	ulTeid []byte
+ 	dlTeid []byte
+ 
++	pduSessionStateMtx sync.RWMutex
++	pduSessionStates   map[int64]pduSession
++
++	pduSessionAmbrMtx sync.RWMutex
++	pduSessionAmbr    map[int64]PduSessionAmbr
++
+ 	n1Conn           net.Conn
++	n1WriteMtx       sync.Mutex
+ 	dataPlaneAddress *net.UDPAddr
+ 
+ 	pduSessionEstablishmentCompleteChan    chan struct{}
+@@ -80,6 +105,9 @@ func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) (*Ran
+ 		pduSessionEstablishmentCompleteChan:    make(chan struct{}, 1),
+ 		ueContextReleaseCompleteChan:           make(chan struct{}, 1),
+ 		pduSessionModifyIndicationCompleteChan: make(chan struct{}, 1),
++		pduSessionStates:                       make(map[int64]pduSession),
++
++		pduSessionAmbr: make(map[int64]PduSessionAmbr),
+ 
+ 		nrdcIndicator:    false,
+ 		nrdcIndicatorMtx: sync.Mutex{},
+@@ -125,6 +153,11 @@ func (r *RanUe) GetDlTeid() []byte {
+ func (r *RanUe) GetN1Conn() net.Conn {
+ 	return r.n1Conn
+ }
++func (r *RanUe) WriteN1Frame(frame n1.Frame) error {
++	r.n1WriteMtx.Lock()
++	defer r.n1WriteMtx.Unlock()
++	return n1.WriteFrame(r.n1Conn, frame)
++}
+ 
+ func (r *RanUe) GetDataPlaneAddress() *net.UDPAddr {
+ 	return r.dataPlaneAddress
+@@ -149,6 +182,85 @@ func (r *RanUe) SetUlTeid(ulTeid []byte) {
+ func (r *RanUe) SetDlTeid(dlTeid []byte) {
+ 	r.dlTeid = dlTeid
+ }
++func (r *RanUe) BeginPduSessionEstablishment(pduSessionID int64) {
++	r.pduSessionStateMtx.Lock()
++	defer r.pduSessionStateMtx.Unlock()
++
++	if r.pduSessionStates == nil {
++		r.pduSessionStates = make(map[int64]pduSession)
++	}
++	r.pduSessionStates[pduSessionID] = pduSession{state: PduSessionStatePending}
++}
++
++func (r *RanUe) EstablishPduSession(pduSessionID int64) {
++	r.pduSessionStateMtx.Lock()
++	defer r.pduSessionStateMtx.Unlock()
++
++	if r.pduSessionStates == nil {
++		r.pduSessionStates = make(map[int64]pduSession)
++	}
++	r.pduSessionStates[pduSessionID] = pduSession{state: PduSessionStateEstablished}
++}
++
++func (r *RanUe) ReleasePduSession(pduSessionID int64) {
++	r.pduSessionStateMtx.Lock()
++	defer r.pduSessionStateMtx.Unlock()
++
++	if r.pduSessionStates == nil {
++		r.pduSessionStates = make(map[int64]pduSession)
++	}
++	r.pduSessionStates[pduSessionID] = pduSession{state: PduSessionStateReleased}
++}
++
++func (r *RanUe) ReleaseAllPduSessions() {
++	r.pduSessionStateMtx.Lock()
++	defer r.pduSessionStateMtx.Unlock()
++
++	for pduSessionID := range r.pduSessionStates {
++		r.pduSessionStates[pduSessionID] = pduSession{state: PduSessionStateReleased}
++	}
++}
++
++func (r *RanUe) GetPduSessionState(pduSessionID int64) (PduSessionState, bool) {
++	r.pduSessionStateMtx.RLock()
++	defer r.pduSessionStateMtx.RUnlock()
++
++	session, ok := r.pduSessionStates[pduSessionID]
++	if !ok {
++		return 0, false
++	}
++	return session.state, true
++}
++
++func (r *RanUe) IsPduSessionEstablished(pduSessionID int64) bool {
++	state, ok := r.GetPduSessionState(pduSessionID)
++	return ok && state == PduSessionStateEstablished
++}
++func (r *RanUe) IsPduSessionPostEstablishment(pduSessionID int64) bool {
++	state, ok := r.GetPduSessionState(pduSessionID)
++	return ok && (state == PduSessionStateEstablished || state == PduSessionStateReleased)
++}
++
++func (r *RanUe) SetPduSessionAmbr(pduSessionID, uplinkBps, downlinkBps int64) {
++	r.pduSessionAmbrMtx.Lock()
++	defer r.pduSessionAmbrMtx.Unlock()
++
++	if r.pduSessionAmbr == nil {
++		r.pduSessionAmbr = make(map[int64]PduSessionAmbr)
++	}
++	r.pduSessionAmbr[pduSessionID] = PduSessionAmbr{
++		UplinkBps:   uplinkBps,
++		DownlinkBps: downlinkBps,
++	}
++}
++
++func (r *RanUe) GetPduSessionAmbr(pduSessionID int64) (PduSessionAmbr, bool) {
++	r.pduSessionAmbrMtx.RLock()
++	defer r.pduSessionAmbrMtx.RUnlock()
++
++	ambr, ok := r.pduSessionAmbr[pduSessionID]
++	return ambr, ok
++}
+ 
+ func (r *RanUe) SetDataPlaneAddress(dataPlaneAddress *net.UDPAddr) {
+ 	r.dataPlaneAddress = dataPlaneAddress
+diff --git a/ue/nas.go b/ue/nas.go
+index 6c60fd359a27f159c8c4b94178029cfea790d5e2..e1be40dba9eb8a3d026c720fffb9875ca253951e 100644
+--- a/ue/nas.go
++++ b/ue/nas.go
+@@ -4,6 +4,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
+ 	"github.com/free-ran-ue/util"
+ 	"github.com/free5gc/nas/ie"
+ 	"github.com/free5gc/nas/message"
+@@ -41,6 +42,52 @@ func readAndDecodeNas[T message.Message](u *Ue, label string) (T, error) {
+ 
+ 	return typed, nil
+ }
++func readAndDecodeFramedNas[T message.Message](u *Ue, label string) (T, error) {
++	var zero T
++
++	frame, err := n1.ReadFrame(u.ranControlPlaneConn)
++	if err != nil {
++		return zero, fmt.Errorf("error read %s frame: %w", label, err)
++	}
++	if frame.Type != n1.FrameTypeNAS {
++		return zero, fmt.Errorf("error decode %s: frame type %d is not NAS", label, frame.Type)
++	}
++	u.NasLog.Tracef("Received %d bytes of %s from RAN", len(frame.Payload), label)
++
++	nasPdu, err := nasDecodeProtected(u, frame.Payload)
++	if err != nil {
++		return zero, fmt.Errorf("error decode %s: %w", label, err)
++	}
++	typed, ok := nasPdu.(T)
++	if !ok {
++		return zero, fmt.Errorf("error nas pdu message type: %+v, expected %s", nasPdu, label)
++	}
++	u.NasLog.Tracef("%s: %+v", label, typed)
++	u.NasLog.Debugf("Receive %s from RAN", label)
++	return typed, nil
++}
++
++func nasDecodeProtected(ue *Ue, payload []byte) (message.Message, error) {
++	if ue == nil || ue.secCtx == nil {
++		return nil, errors.New("post-establishment NAS security context is unavailable")
++	}
++	if len(payload) < int(message.SecHdrLen) {
++		return nil, errors.New("protected NAS payload is too short")
++	}
++	if payload[0] != byte(message.Epd5GSMobilityMgmtMsg) {
++		return nil, errors.New("post-establishment NAS payload has invalid EPD")
++	}
++
++	switch message.GetSecHdrType(payload) {
++	case message.SecHdrTypeIntegrityProtected,
++		message.SecHdrTypeIntegrityProtectedAndCiphered,
++		message.SecHdrTypeIntegrityProtectedWithNew5gNasSecCtx,
++		message.SecHdrTypeIntegrityProtectedAndCipheredWithNew5gNasSecCtx:
++		return nasDecode(ue, payload)
++	default:
++		return nil, errors.New("post-establishment NAS payload is not integrity protected")
++	}
++}
+ 
+ func nasEncode(m message.Message, sc *message.SecCtx, hdrType message.SecHdrType) ([]byte, error) {
+ 	if m == nil {
+@@ -266,3 +313,93 @@ func getNasPduFromNasPduSessionEstablishmentAccept(dlNasTransport *message.DLNAS
+ 
+ 	return message.ParseGSM(dlNasTransport.PayloadCntr.Contents)
+ }
++
++func buildPduSessionModificationComplete(pduSessionId, pti uint8) ([]byte, error) {
++	pduSessionModificationComplete := &message.PDUSessModComplete{
++		PDUSessId: pduSessionId,
++		PTI:       pti,
++	}
++	return pduSessionModificationComplete.MarshalBinary()
++}
++
++func getPduSessionModificationComplete(pduSessionId, pti uint8) ([]byte, error) {
++	return buildPduSessionModificationComplete(pduSessionId, pti)
++}
++
++func buildUlNasTransportMessageForPduSessionModification(nasMessageContainer []byte, pduSessionId uint8) *message.ULNASTransport {
++	return &message.ULNASTransport{
++		PayloadCntrType: &ie.PayloadCntrType{
++			Value: ie.PayloadCntrType_N1SMInfo,
++		},
++		PayloadCntr: &ie.PayloadCntr{
++			Pct:      ie.PayloadCntrType_N1SMInfo,
++			Contents: nasMessageContainer,
++		},
++		PDUSessID: &ie.PDUSessId2{
++			Value: pduSessionId,
++		},
++	}
++}
++
++func getUlNasTransportMessageForPduSessionModification(nasMessageContainer []byte, pduSessionId uint8) *message.ULNASTransport {
++	return buildUlNasTransportMessageForPduSessionModification(nasMessageContainer, pduSessionId)
++}
++
++func getNasPduFromDlNasTransport(dlNasTransport *message.DLNASTransport) (message.GSMMessage, error) {
++	if dlNasTransport == nil {
++		return nil, errors.New("dl nas transport is nil")
++	}
++	if dlNasTransport.PayloadCntr == nil {
++		return nil, errors.New("dl nas transport has no payload container")
++	}
++	if len(dlNasTransport.PayloadCntr.Contents) == 0 {
++		return nil, errors.New("dl nas transport payload container is empty")
++	}
++
++	return message.ParseGSM(dlNasTransport.PayloadCntr.Contents)
++}
++
++func getPduSessionModificationCommand(dlNasTransport *message.DLNASTransport, pduSessionId uint8) (*message.PDUSessModCmd, error) {
++	if dlNasTransport == nil {
++		return nil, errors.New("dl nas transport is nil")
++	}
++	if dlNasTransport.PDUSessID == nil {
++		return nil, errors.New("dl nas transport has no pdu session id")
++	}
++	if dlNasTransport.PDUSessID.Value != pduSessionId {
++		return nil, fmt.Errorf("dl nas transport pdu session id %d does not match active session %d", dlNasTransport.PDUSessID.Value, pduSessionId)
++	}
++
++	gsmMessage, err := getNasPduFromDlNasTransport(dlNasTransport)
++	if err != nil {
++		return nil, fmt.Errorf("error parse dl nas transport payload: %+v", err)
++	}
++	pduSessionModificationCommand, ok := gsmMessage.(*message.PDUSessModCmd)
++	if !ok {
++		return nil, fmt.Errorf("unexpected dl nas transport payload %T, expected PDU session modification command", gsmMessage)
++	}
++	if pduSessionModificationCommand.PDUSessId != pduSessionId {
++		return nil, fmt.Errorf("pdu session modification command pdu session id %d does not match active session %d", pduSessionModificationCommand.PDUSessId, pduSessionId)
++	}
++	if pduSessionModificationCommand.SessAMBR == nil {
++		return nil, errors.New("pdu session modification command has no session ambr")
++	}
++	if pduSessionModificationCommand.Cause5GSM != nil ||
++		pduSessionModificationCommand.RQTimerValue != nil ||
++		pduSessionModificationCommand.AlwaysonPDUSessInd != nil ||
++		pduSessionModificationCommand.AuthoQosRules != nil ||
++		pduSessionModificationCommand.MappedEPSBearerCtxs != nil ||
++		pduSessionModificationCommand.AuthoQosFlowDescs != nil ||
++		pduSessionModificationCommand.ExtendedProtCfgOpts != nil ||
++		pduSessionModificationCommand.ATSSSCntr != nil ||
++		pduSessionModificationCommand.IPHdrCompressionCfg != nil ||
++		pduSessionModificationCommand.PortMgmtInfoCntr != nil ||
++		pduSessionModificationCommand.ServingPLMNRateCtrl != nil ||
++		pduSessionModificationCommand.EthHdrCompressionCfg != nil ||
++		pduSessionModificationCommand.ReceivedMBSCntr != nil ||
++		pduSessionModificationCommand.SvcLvlAACntr != nil {
++		return nil, errors.New("pdu session modification command contains unsupported information elements")
++	}
++
++	return pduSessionModificationCommand, nil
++}
+diff --git a/ue/nas_test.go b/ue/nas_test.go
+index a00398833d2eb8af5f6a33c84e23c98e6d1ea80d..d7c2e2f53f52b194ff5ef8972de126e91a77120a 100644
+--- a/ue/nas_test.go
++++ b/ue/nas_test.go
+@@ -5,6 +5,7 @@ import (
+ 
+ 	"github.com/free-ran-ue/util"
+ 	"github.com/free5gc/nas/ie"
++	"github.com/free5gc/nas/message"
+ 	"github.com/free5gc/openapi/models"
+ 	"github.com/go-playground/assert"
+ )
+@@ -230,3 +231,192 @@ func TestBuildUeDeRegistrationRequest(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestBuildPduSessionModificationComplete(t *testing.T) {
++	encoded, err := buildPduSessionModificationComplete(4, 23)
++	if err != nil {
++		t.Fatalf("build modification complete: %v", err)
++	}
++
++	decoded, err := message.ParseGSM(encoded)
++	if err != nil {
++		t.Fatalf("parse modification complete: %v", err)
++	}
++	modificationComplete, ok := decoded.(*message.PDUSessModComplete)
++	if !ok {
++		t.Fatalf("decoded message type %T, want *message.PDUSessModComplete", decoded)
++	}
++	if modificationComplete.PDUSessId != 4 || modificationComplete.PTI != 23 {
++		t.Fatalf("decoded session/PTI = %d/%d, want 4/23", modificationComplete.PDUSessId, modificationComplete.PTI)
++	}
++}
++
++func TestBuildUlNasTransportMessageForPduSessionModification(t *testing.T) {
++	payload, err := buildPduSessionModificationComplete(4, 23)
++	if err != nil {
++		t.Fatalf("build modification complete: %v", err)
++	}
++
++	transport := buildUlNasTransportMessageForPduSessionModification(payload, 4)
++	encoded, err := transport.MarshalBinary()
++	if err != nil {
++		t.Fatalf("marshal UL NAS transport: %v", err)
++	}
++	decoded, err := message.ParseGMM(encoded)
++	if err != nil {
++		t.Fatalf("parse UL NAS transport: %v", err)
++	}
++	ulNasTransport, ok := decoded.(*message.ULNASTransport)
++	if !ok {
++		t.Fatalf("decoded message type %T, want *message.ULNASTransport", decoded)
++	}
++	if ulNasTransport.PDUSessID == nil || ulNasTransport.PDUSessID.Value != 4 {
++		t.Fatalf("decoded session ID = %+v, want 4", ulNasTransport.PDUSessID)
++	}
++	if ulNasTransport.ReqType != nil {
++		t.Fatalf("modification complete must not carry request type")
++	}
++	inner, err := message.ParseGSM(ulNasTransport.PayloadCntr.Contents)
++	if err != nil {
++		t.Fatalf("parse UL NAS payload: %v", err)
++	}
++	modificationComplete := inner.(*message.PDUSessModComplete)
++	if modificationComplete.PTI != 23 {
++		t.Fatalf("decoded PTI = %d, want 23", modificationComplete.PTI)
++	}
++}
++
++func TestGetPduSessionModificationCommandValidation(t *testing.T) {
++	validAmbr := &ie.SessAMBR{
++		UnitUplink:    ie.Rate_1Mbps,
++		ValueUplink:   10,
++		UnitDownlink:  ie.Rate_1Mbps,
++		ValueDownlink: 20,
++	}
++	validCommand := &message.PDUSessModCmd{
++		PDUSessId: 4,
++		PTI:       23,
++		SessAMBR:  validAmbr,
++	}
++	validPayload, err := validCommand.MarshalBinary()
++	if err != nil {
++		t.Fatalf("marshal valid command: %v", err)
++	}
++	innerMismatchCommand := &message.PDUSessModCmd{
++		PDUSessId: 5,
++		PTI:       23,
++		SessAMBR:  validAmbr,
++	}
++	innerMismatchPayload, err := innerMismatchCommand.MarshalBinary()
++	if err != nil {
++		t.Fatalf("marshal inner mismatch command: %v", err)
++	}
++
++	tests := []struct {
++		name      string
++		sessionID uint8
++		payload   []byte
++		wantError bool
++	}{
++		{
++			name:      "valid ambr-only command",
++			sessionID: 4,
++			payload:   validPayload,
++		},
++		{
++			name:      "outer session mismatch",
++			sessionID: 5,
++			payload:   validPayload,
++			wantError: true,
++		},
++		{
++			name:      "inner session mismatch",
++			sessionID: 4,
++			payload:   innerMismatchPayload,
++			wantError: true,
++		},
++		{
++			name:      "malformed payload",
++			sessionID: 4,
++			payload:   []byte{0x2e, 0x04, 0x17},
++			wantError: true,
++		},
++		{
++			name:      "missing session ambr",
++			sessionID: 4,
++			payload:   []byte{0x2e, 0x04, 0x17, byte(message.MsgTypePDUSessModCmd)},
++			wantError: true,
++		},
++	}
++
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			transport := &message.DLNASTransport{
++				PDUSessID: &ie.PDUSessId2{Value: test.sessionID},
++				PayloadCntr: &ie.PayloadCntr{
++					Contents: test.payload,
++				},
++			}
++			command, err := getPduSessionModificationCommand(transport, 4)
++			if test.wantError {
++				if err == nil {
++					t.Fatalf("expected validation error, got command %+v", command)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatalf("validate command: %v", err)
++			}
++			if command.SessAMBR.ValueUplink != 10 || command.SessAMBR.ValueDownlink != 20 {
++				t.Fatalf("decoded AMBR = %s", command.SessAMBR.String())
++			}
++		})
++	}
++}
++func TestPostEstablishmentNasRejectsPlainNas(t *testing.T) {
++	plainNas := []byte{byte(message.Epd5GSMobilityMgmtMsg), byte(message.SecHdrTypePlainNas), 0x43}
++	ue := &Ue{authentication: authentication{
++		secCtx: &message.SecCtx{
++			UplinkCount:   &message.Count{},
++			DownlinkCount: &message.Count{},
++			IntegrityAlg:  message.AlgIntegrity128NIA2,
++			CipheringAlg:  message.AlgCiphering128NEA2,
++		},
++	}}
++	if err := ue.processPostEstablishmentNasMessage(plainNas); err == nil {
++		t.Fatal("plain NAS was accepted after establishment")
++	}
++}
++func TestPostEstablishmentNasPreservesProtectedCount(t *testing.T) {
++	sender := &message.SecCtx{
++		Side:          message.CoreNetworkSide,
++		UplinkCount:   &message.Count{},
++		DownlinkCount: &message.Count{},
++		CipheringAlg:  message.AlgCiphering128NEA0,
++		IntegrityAlg:  message.AlgIntegrity128NIA0,
++	}
++	receiver := &message.SecCtx{
++		Side:          message.UESide,
++		UplinkCount:   &message.Count{},
++		DownlinkCount: &message.Count{},
++		CipheringAlg:  message.AlgCiphering128NEA0,
++		IntegrityAlg:  message.AlgIntegrity128NIA0,
++	}
++	for index := range 2 {
++		encoded, err := message.Marshal(&message.RegComplete{}, sender, message.SecHdrTypeIntegrityProtected)
++		if err != nil {
++			t.Fatalf("marshal protected NAS %d: %v", index, err)
++		}
++
++		decoded, err := nasDecodeProtected(&Ue{authentication: authentication{secCtx: receiver}}, encoded)
++		if err != nil {
++			t.Fatalf("decode protected NAS %d: %v", index, err)
++		}
++		if _, ok := decoded.(*message.RegComplete); !ok {
++			t.Fatalf("decoded protected NAS %d as %T", index, decoded)
++		}
++	}
++	if got := receiver.DownlinkCount.Get(); got != 1 {
++		t.Fatalf("downlink NAS count = %d, want 1", got)
++	}
++}
+diff --git a/ue/ue.go b/ue/ue.go
+index 50acfef6e1515bce280f9a73b43508ee36ca1808..571d2d2d7e700702828eacd14429ec4b188d8521 100644
+--- a/ue/ue.go
++++ b/ue/ue.go
+@@ -14,6 +14,7 @@ import (
+ 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/logger"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
+ 	"github.com/free-ran-ue/util"
+ 	"github.com/free5gc/nas/ie"
+ 	"github.com/free5gc/nas/message"
+@@ -43,11 +44,12 @@ type pduSession struct {
+ }
+ 
+ type pduSessionEstablishmentAccept struct {
+-	ueIp    string
+-	qosRule []uint8
+-	dnn     string
+-	sst     uint8
+-	sd      [3]uint8
++	ueIp     string
++	qosRule  []uint8
++	dnn      string
++	sst      uint8
++	sd       [3]uint8
++	sessAmbr *ie.SessAMBR
+ }
+ 
+ type dcRanDataPlane struct {
+@@ -538,15 +540,25 @@ func (u *Ue) processUeDeregistration() error {
+ 	}
+ 	u.NasLog.Tracef("Encoded UE deregistration request: %+v", encodedDeregistrationRequest)
+ 
+-	n, err := u.ranControlPlaneConn.Write(encodedDeregistrationRequest)
+-	if err != nil {
++	if err := n1.WriteFrame(u.ranControlPlaneConn, n1.Frame{
++		Type:    n1.FrameTypeNAS,
++		Payload: encodedDeregistrationRequest,
++	}); err != nil {
+ 		return fmt.Errorf("error send ue deregistration request: %+v", err)
+ 	}
+-	u.NasLog.Tracef("Sent %d bytes of UE deregistration request to RAN", n)
++	u.NasLog.Tracef("Sent %d bytes of UE deregistration request to RAN", len(encodedDeregistrationRequest))
+ 	u.NasLog.Debugln("Send UE deregistration request to RAN")
+ 
+-	// receive ue deregistration accept
+-	if _, err := readAndDecodeNas[*message.DeregAcceptUEOrig](u, "NAS UE Deregistration Accept"); err != nil {
++	if err := u.ranControlPlaneConn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
++		return fmt.Errorf("error set deregistration read deadline: %+v", err)
++	}
++	defer func() {
++		if err := u.ranControlPlaneConn.SetReadDeadline(time.Time{}); err != nil {
++			u.RanLog.Warnf("Error clear deregistration read deadline: %+v", err)
++		}
++	}()
++
++	if _, err := readAndDecodeFramedNas[*message.DeregAcceptUEOrig](u, "NAS UE Deregistration Accept"); err != nil {
+ 		return err
+ 	}
+ 
+@@ -563,6 +575,11 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTrans
+ 
+ 	switch pduSessionEstablishmentAccept := gsmMessage.(type) {
+ 	case *message.PDUSessEstAccept:
++		if pduSessionEstablishmentAccept.SessAMBR != nil {
++			sessAmbr := *pduSessionEstablishmentAccept.SessAMBR
++			u.pduSessionEstablishmentAccept.sessAmbr = &sessAmbr
++			u.PduLog.Infof("PDU session AMBR: %s", sessAmbr.String())
++		}
+ 		if pduSessionEstablishmentAccept.PDUAddr != nil {
+ 			pduAddress := pduSessionEstablishmentAccept.PDUAddr.IPv4
+ 			u.pduSessionEstablishmentAccept.ueIp = fmt.Sprintf("%d.%d.%d.%d", pduAddress[0], pduAddress[1], pduAddress[2], pduAddress[3])
+@@ -601,6 +618,58 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(dlNasTrans
+ 
+ 	return nil
+ }
++func (u *Ue) processPduSessionModificationCommand(dlNasTransport *message.DLNASTransport) error {
++	pduSessionModificationCommand, err := getPduSessionModificationCommand(dlNasTransport, constant.PDU_SESSION_ID)
++	if err != nil {
++		return err
++	}
++
++	sessAmbr := *pduSessionModificationCommand.SessAMBR
++	u.pduSessionEstablishmentAccept.sessAmbr = &sessAmbr
++	u.PduLog.Infof("PDU session AMBR updated: %s", sessAmbr.String())
++
++	pduSessionModificationComplete, err := getPduSessionModificationComplete(
++		pduSessionModificationCommand.PDUSessId,
++		pduSessionModificationCommand.PTI,
++	)
++	if err != nil {
++		return fmt.Errorf("error build pdu session modification complete: %+v", err)
++	}
++	u.NasLog.Tracef("PDU session modification complete: %+v", pduSessionModificationComplete)
++
++	ulNasTransport := getUlNasTransportMessageForPduSessionModification(
++		pduSessionModificationComplete,
++		pduSessionModificationCommand.PDUSessId,
++	)
++	u.NasLog.Tracef("UL NAS transport pdu session modification complete: %+v", ulNasTransport)
++
++	encodedUlNasTransport, err := nasEncode(ulNasTransport, u.secCtx, message.SecHdrTypeIntegrityProtectedAndCiphered)
++	if err != nil {
++		return fmt.Errorf("error encode ul nas transport pdu session modification complete: %+v", err)
++	}
++	if err := n1.WriteFrame(u.ranControlPlaneConn, n1.Frame{
++		Type:    n1.FrameTypeNAS,
++		Payload: encodedUlNasTransport,
++	}); err != nil {
++		return fmt.Errorf("error send ul nas transport pdu session modification complete: %+v", err)
++	}
++	u.NasLog.Tracef("Sent %d bytes of UL NAS transport pdu session modification complete to RAN", len(encodedUlNasTransport))
++	u.NasLog.Debugln("Send UL NAS transport pdu session modification complete to RAN")
++	return nil
++}
++
++func (u *Ue) processPostEstablishmentNasMessage(payload []byte) error {
++	nasPdu, err := nasDecodeProtected(u, payload)
++	if err != nil {
++		return err
++	}
++
++	dlNasTransport, ok := nasPdu.(*message.DLNASTransport)
++	if !ok {
++		return fmt.Errorf("unexpected post-establishment NAS message %T", nasPdu)
++	}
++	return u.processPduSessionModificationCommand(dlNasTransport)
++}
+ 
+ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
+ 	u.RanLog.Infoln("Waiting for RAN message")
+@@ -619,22 +688,27 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
+ 		}
+ 	}()
+ 
+-	buffer := make([]byte, 1024)
+ 	for {
+-		n, err := u.ranControlPlaneConn.Read(buffer)
++		frame, err := n1.ReadFrame(u.ranControlPlaneConn)
+ 		if err != nil {
+ 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
+ 				break
+ 			}
+-			u.RanLog.Warnf("Error read from ran control plane: %+v", err)
+-			continue
++			u.RanLog.Warnf("Error read framed message from ran control plane: %+v", err)
++			break
+ 		}
+ 
+-		switch string(buffer[:n]) {
+-		case constant.UE_TUNNEL_UPDATE:
++		switch frame.Type {
++		case n1.FrameTypeTunnelUpdate:
+ 			go u.updateDataPlane()
++		case n1.FrameTypeNAS:
++			if err := u.processPostEstablishmentNasMessage(frame.Payload); err != nil {
++				u.RanLog.Warnf("Error process post-establishment NAS message: %+v", err)
++				return
++			}
+ 		default:
+-			u.RanLog.Warnf("Received unknown message from RAN: %+v", buffer[:n])
++			u.RanLog.Warnf("Received unsupported framed message type %d", frame.Type)
++			return
+ 		}
+ 	}
+ 
+diff --git a/gnb/ngapDispatcher_test.go b/gnb/ngapDispatcher_test.go
+new file mode 100644
+index 0000000..0a36aee
+--- /dev/null
++++ b/gnb/ngapDispatcher_test.go
+@@ -0,0 +1,163 @@
++package gnb
++
++import (
++	"fmt"
++	"net"
++	"testing"
++
++	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/n1"
++	"github.com/free5gc/ngap/aper"
++	"github.com/free5gc/ngap/ie"
++	"github.com/free5gc/ngap/message"
++)
++
++func modifyRequestTransferBytes(t *testing.T, uplinkBps, downlinkBps int64) aper.OctetString {
++	t.Helper()
++	transfer := ie.PDUSessionResourceModifyRequestTransfer{
++		ProtocolIEs: &ie.ProtocolIEContainerPDUSessionResourceModifyRequestTransferIEs{
++			List: []ie.PDUSessionResourceModifyRequestTransferIEs{
++				{
++					PDUSessionAggregateMaximumBitRate: &ie.PDUSessionAggregateMaximumBitRate{
++						PDUSessionAggregateMaximumBitRateUL: &ie.BitRate{Value: uplinkBps},
++						PDUSessionAggregateMaximumBitRateDL: &ie.BitRate{Value: downlinkBps},
++					},
++				},
++			},
++		},
++	}
++	encoded, err := ie.MarshalBinary(&transfer)
++	if err != nil {
++		t.Fatalf("marshal modify request transfer: %v", err)
++	}
++	return aper.OctetString(encoded)
++}
++
++func TestApplyPduSessionResourceModifyRequestItem(t *testing.T) {
++	ueConn, peerConn := net.Pipe()
++	defer ueConn.Close()
++	defer peerConn.Close()
++
++	nasPdu := []byte{0x7e, 0x01, 0x02}
++	received := make(chan n1.Frame, 1)
++	go func() {
++		frame, _ := n1.ReadFrame(peerConn)
++		received <- frame
++	}()
++
++	transfer := modifyRequestTransferBytes(t, 1200000, 3400000)
++	item := ie.PDUSessionResourceModifyItemModReq{
++		PDUSessionID:                            &ie.PDUSessionID{Value: constant.PDU_SESSION_ID},
++		NASPDU:                                  &ie.NASPDU{Value: nasPdu},
++		PDUSessionResourceModifyRequestTransfer: &transfer,
++	}
++	ranUe := &RanUe{n1Conn: ueConn}
++	ranUe.EstablishPduSession(constant.PDU_SESSION_ID)
++	request, err := applyPduSessionResourceModifyRequestItem(ranUe, item)
++	if err != nil {
++		t.Fatalf("apply modify request item: %v", err)
++	}
++	if request.uplinkBps != 1200000 || request.downlinkBps != 3400000 {
++		t.Fatalf("unexpected decoded AMBR: ul=%d dl=%d", request.uplinkBps, request.downlinkBps)
++	}
++	got := <-received
++	if got.Type != n1.FrameTypeNAS || string(got.Payload) != string(nasPdu) {
++		t.Fatalf("unexpected NAS frame: got %+v want type=%d payload=%x", got, n1.FrameTypeNAS, nasPdu)
++	}
++	ambr, ok := ranUe.GetPduSessionAmbr(constant.PDU_SESSION_ID)
++	if !ok || ambr.UplinkBps != 1200000 || ambr.DownlinkBps != 3400000 {
++		t.Fatalf("unexpected retained AMBR: %+v, present=%t", ambr, ok)
++	}
++}
++
++func TestApplyPduSessionResourceModifyRequestItemRejectsUnsupportedTransfer(t *testing.T) {
++	transfer := ie.PDUSessionResourceModifyRequestTransfer{
++		ProtocolIEs: &ie.ProtocolIEContainerPDUSessionResourceModifyRequestTransferIEs{},
++	}
++	encoded, err := ie.MarshalBinary(&transfer)
++	if err != nil {
++		t.Fatalf("marshal unsupported transfer: %v", err)
++	}
++	transferOctets := aper.OctetString(encoded)
++	item := ie.PDUSessionResourceModifyItemModReq{
++		PDUSessionID:                            &ie.PDUSessionID{Value: constant.PDU_SESSION_ID},
++		PDUSessionResourceModifyRequestTransfer: &transferOctets,
++	}
++	ranUe := &RanUe{}
++	if _, err := applyPduSessionResourceModifyRequestItem(ranUe, item); err == nil {
++		t.Fatal("unsupported transfer was accepted")
++	}
++	if _, ok := ranUe.GetPduSessionAmbr(constant.PDU_SESSION_ID); ok {
++		t.Fatal("unsupported transfer changed retained AMBR")
++	}
++}
++func TestApplyPduSessionResourceModifyRequestItemRejectsUnestablishedSession(t *testing.T) {
++	transfer := modifyRequestTransferBytes(t, 1200000, 3400000)
++	item := ie.PDUSessionResourceModifyItemModReq{
++		PDUSessionID:                            &ie.PDUSessionID{Value: constant.PDU_SESSION_ID},
++		PDUSessionResourceModifyRequestTransfer: &transfer,
++	}
++
++	for _, state := range []PduSessionState{PduSessionStatePending, PduSessionStateReleased} {
++		t.Run(fmt.Sprintf("state-%d", state), func(t *testing.T) {
++			ranUe := &RanUe{}
++			if state == PduSessionStatePending {
++				ranUe.BeginPduSessionEstablishment(constant.PDU_SESSION_ID)
++			} else {
++				ranUe.EstablishPduSession(constant.PDU_SESSION_ID)
++				ranUe.ReleasePduSession(constant.PDU_SESSION_ID)
++			}
++			if _, err := applyPduSessionResourceModifyRequestItem(ranUe, item); err == nil {
++				t.Fatalf("modify accepted for session state %d", state)
++			}
++			if _, ok := ranUe.GetPduSessionAmbr(constant.PDU_SESSION_ID); ok {
++				t.Fatalf("modify changed AMBR for session state %d", state)
++			}
++		})
++	}
++}
++
++func TestBuildPduSessionResourceModifyResponsePreservesIDs(t *testing.T) {
++	responseTransfer, err := getPduSessionResourceModifyResponseTransfer()
++	if err != nil {
++		t.Fatalf("build response transfer: %v", err)
++	}
++	unsuccessfulTransfer, err := getPduSessionResourceModifyUnsuccessfulTransfer()
++	if err != nil {
++		t.Fatalf("build unsuccessful transfer: %v", err)
++	}
++	responseTransferOctets := aper.OctetString(responseTransfer)
++	unsuccessfulTransferOctets := aper.OctetString(unsuccessfulTransfer)
++	response, err := getPduSessionResourceModifyResponse(
++		0x1234,
++		0x5678,
++		[]ie.PDUSessionResourceModifyItemModRes{{
++			PDUSessionID:                             &ie.PDUSessionID{Value: constant.PDU_SESSION_ID},
++			PDUSessionResourceModifyResponseTransfer: &responseTransferOctets,
++		}},
++		[]ie.PDUSessionResourceFailedToModifyItemModRes{{
++			PDUSessionID: &ie.PDUSessionID{Value: 9},
++			PDUSessionResourceModifyUnsuccessfulTransfer: &unsuccessfulTransferOctets,
++		}},
++	)
++	if err != nil {
++		t.Fatalf("marshal modify response: %v", err)
++	}
++	parsed, err := message.Parse(response)
++	if err != nil {
++		t.Fatalf("parse modify response: %v", err)
++	}
++	modifyResponse, ok := parsed.(*message.PDUSessionResourceModifyResponse)
++	if !ok {
++		t.Fatalf("unexpected response type %T", parsed)
++	}
++	if modifyResponse.AMFUENGAPID.Value != 0x1234 || modifyResponse.RANUENGAPID.Value != 0x5678 {
++		t.Fatalf("response changed UE IDs: amf=%d ran=%d", modifyResponse.AMFUENGAPID.Value, modifyResponse.RANUENGAPID.Value)
++	}
++	if modifyResponse.PDUSessionResourceModifyListModRes.List[0].PDUSessionID.Value != constant.PDU_SESSION_ID {
++		t.Fatalf("response changed successful PDU session ID")
++	}
++	if modifyResponse.PDUSessionResourceFailedToModifyListModRes.List[0].PDUSessionID.Value != 9 {
++		t.Fatalf("response changed failed PDU session ID")
++	}
++}
+diff --git a/n1/frame.go b/n1/frame.go
+new file mode 100644
+index 0000000..7020071
+--- /dev/null
++++ b/n1/frame.go
+@@ -0,0 +1,105 @@
++package n1
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"io"
++)
++
++type FrameType uint8
++
++const (
++	FrameTypeNAS          FrameType = 1
++	FrameTypeTunnelUpdate FrameType = 2
++)
++
++type Frame struct {
++	Type    FrameType
++	Payload []byte
++}
++
++const (
++	frameHeaderSize = 9
++	maxPayloadSize  = 64 * 1024
++)
++
++var frameMagic = [4]byte{'F', 'R', 'U', '1'}
++
++func WriteFrame(w io.Writer, frame Frame) error {
++	if err := validateFrame(frame); err != nil {
++		return err
++	}
++
++	wire := make([]byte, frameHeaderSize+len(frame.Payload))
++	copy(wire[:4], frameMagic[:])
++	wire[4] = byte(frame.Type)
++	binary.BigEndian.PutUint32(wire[5:frameHeaderSize], uint32(len(frame.Payload)))
++	copy(wire[frameHeaderSize:], frame.Payload)
++
++	if err := writeFull(w, wire); err != nil {
++		return fmt.Errorf("write frame: %w", err)
++	}
++	return nil
++}
++
++func ReadFrame(r io.Reader) (Frame, error) {
++	var header [frameHeaderSize]byte
++	if _, err := io.ReadFull(r, header[:]); err != nil {
++		return Frame{}, err
++	}
++	if string(header[:4]) != string(frameMagic[:]) {
++		return Frame{}, errors.New("invalid frame magic")
++	}
++
++	frame := Frame{
++		Type: FrameType(header[4]),
++	}
++	payloadSize := binary.BigEndian.Uint32(header[5:])
++	if payloadSize > maxPayloadSize {
++		return Frame{}, fmt.Errorf("frame payload length %d exceeds maximum %d", payloadSize, maxPayloadSize)
++	}
++	frame.Payload = make([]byte, payloadSize)
++	if _, err := io.ReadFull(r, frame.Payload); err != nil {
++		return Frame{}, err
++	}
++	if err := validateFrame(frame); err != nil {
++		return Frame{}, err
++	}
++	return frame, nil
++}
++
++func validateFrame(frame Frame) error {
++	if len(frame.Payload) > maxPayloadSize {
++		return fmt.Errorf("frame payload length %d exceeds maximum %d", len(frame.Payload), maxPayloadSize)
++	}
++	switch frame.Type {
++	case FrameTypeNAS:
++		if len(frame.Payload) == 0 {
++			return errors.New("NAS frame payload is empty")
++		}
++	case FrameTypeTunnelUpdate:
++		if len(frame.Payload) != 0 {
++			return errors.New("tunnel update frame payload is not empty")
++		}
++	default:
++		return fmt.Errorf("unknown frame type %d", frame.Type)
++	}
++	return nil
++}
++
++func writeFull(w io.Writer, payload []byte) error {
++	for len(payload) > 0 {
++		n, err := w.Write(payload)
++		if n > 0 {
++			payload = payload[n:]
++		}
++		if err != nil {
++			return err
++		}
++		if n == 0 {
++			return io.ErrShortWrite
++		}
++	}
++	return nil
++}
+diff --git a/n1/frame_test.go b/n1/frame_test.go
+new file mode 100644
+index 0000000..9d7f17f
+--- /dev/null
++++ b/n1/frame_test.go
+@@ -0,0 +1,63 @@
++package n1
++
++import (
++	"bytes"
++	"io"
++	"testing"
++)
++
++type chunkReader struct {
++	reader *bytes.Reader
++	chunk  int
++}
++
++func (r *chunkReader) Read(p []byte) (int, error) {
++	if len(p) > r.chunk {
++		p = p[:r.chunk]
++	}
++	return r.reader.Read(p)
++}
++
++func TestReadFrameHandlesSplitAndCoalescedFrames(t *testing.T) {
++	var wire bytes.Buffer
++	if err := WriteFrame(&wire, Frame{Type: FrameTypeTunnelUpdate}); err != nil {
++		t.Fatalf("write tunnel update frame: %v", err)
++	}
++	payload := []byte{0x7e, 0x02, 0x01, 0x02}
++	if err := WriteFrame(&wire, Frame{Type: FrameTypeNAS, Payload: payload}); err != nil {
++		t.Fatalf("write NAS frame: %v", err)
++	}
++
++	reader := &chunkReader{reader: bytes.NewReader(wire.Bytes()), chunk: 1}
++	first, err := ReadFrame(reader)
++	if err != nil {
++		t.Fatalf("read split tunnel update frame: %v", err)
++	}
++	if first.Type != FrameTypeTunnelUpdate || len(first.Payload) != 0 {
++		t.Fatalf("unexpected tunnel update frame: %+v", first)
++	}
++
++	second, err := ReadFrame(reader)
++	if err != nil {
++		t.Fatalf("read coalesced NAS frame: %v", err)
++	}
++	if second.Type != FrameTypeNAS || !bytes.Equal(second.Payload, payload) {
++		t.Fatalf("unexpected NAS frame: %+v", second)
++	}
++
++	if _, err := ReadFrame(reader); err != io.EOF {
++		t.Fatalf("read after coalesced frames returned %v, want EOF", err)
++	}
++}
++
++func TestWriteFrameRejectsInvalidPayloads(t *testing.T) {
++	for _, frame := range []Frame{
++		{Type: FrameTypeNAS},
++		{Type: FrameTypeTunnelUpdate, Payload: []byte{1}},
++		{Type: FrameType(99)},
++	} {
++		if err := WriteFrame(io.Discard, frame); err == nil {
++			t.Fatalf("invalid frame %+v was accepted", frame)
++		}
++	}
++}

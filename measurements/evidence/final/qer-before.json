@@ -1,0 +1,91 @@
+[
+  {
+    "ID": 3,
+    "Gate": 0,
+    "MBR": {
+      "ULHigh": 812,
+      "ULLow": 128,
+      "UL_Kbps": 208000,
+      "DLHigh": 812,
+      "DLLow": 128,
+      "DL_Kbps": 208000
+    },
+    "GBR": {
+      "ULHigh": 0,
+      "ULLow": 0,
+      "UL_Kbps": 0,
+      "DLHigh": 0,
+      "DLLow": 0,
+      "DL_Kbps": 0
+    },
+    "CorrID": 0,
+    "RQI": 0,
+    "QFI": 2,
+    "PPI": 0,
+    "PDRIDs": [
+      4,
+      3
+    ],
+    "SEID": 1
+  },
+  {
+    "ID": 1,
+    "Gate": 0,
+    "MBR": {
+      "ULHigh": 781,
+      "ULLow": 64,
+      "UL_Kbps": 200000,
+      "DLHigh": 390,
+      "DLLow": 160,
+      "DL_Kbps": 100000
+    },
+    "GBR": {
+      "ULHigh": 0,
+      "ULLow": 0,
+      "UL_Kbps": 0,
+      "DLHigh": 0,
+      "DLLow": 0,
+      "DL_Kbps": 0
+    },
+    "CorrID": 0,
+    "RQI": 0,
+    "QFI": 0,
+    "PPI": 0,
+    "PDRIDs": [
+      4,
+      2,
+      1,
+      3
+    ],
+    "SEID": 1
+  },
+  {
+    "ID": 2,
+    "Gate": 0,
+    "MBR": {
+      "ULHigh": 0,
+      "ULLow": 0,
+      "UL_Kbps": 0,
+      "DLHigh": 0,
+      "DLLow": 0,
+      "DL_Kbps": 0
+    },
+    "GBR": {
+      "ULHigh": 0,
+      "ULLow": 0,
+      "UL_Kbps": 0,
+      "DLHigh": 0,
+      "DLLow": 0,
+      "DL_Kbps": 0
+    },
+    "CorrID": 0,
+    "RQI": 0,
+    "QFI": 1,
+    "PPI": 0,
+    "PDRIDs": [
+      2,
+      1
+    ],
+    "SEID": 1
+  }
+]

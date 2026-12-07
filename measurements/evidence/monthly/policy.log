@@ -1,0 +1,19 @@
+pcf.log:2026-12-07T10:46:27.610207608Z[36m [INFO][PCF][SMpolicy] [0mUMC: remaining usage of [umc-limit-1] stored in the UDR: 52428800 bytes
+pcf.log:2026-12-07T10:46:27.610222508Z[36m [INFO][PCF][SMpolicy] [0mUMC: session usage monitoring [umc-limit-1] for SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99], volume threshold 26214400 bytes (52428800 of 52428800 bytes remaining)
+pcf.log:2026-12-07T10:46:38.818259733Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99]: 26215208 bytes used, 26213592 of 52428800 bytes of [umc-limit-1] remaining
+pcf.log:2026-12-07T10:46:38.821271602Z[36m [INFO][PCF][SMpolicy] [0mUMC: remaining usage of [umc-limit-1] stored in the UDR: 26213592 bytes
+pcf.log:2026-12-07T10:46:38.821292722Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99] throttled: 26213592 of 52428800 bytes of [umc-limit-1] remaining, Session-AMBR UL 10 Mbps DL 10 Mbps
+pcf.log:2026-12-07T10:46:38.821297482Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99]: next volume threshold of [umc-limit-1] 26213592 bytes
+pcf.log:2026-12-07T10:46:58.586020892Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99]: 26214000 bytes used, 0 of 52428800 bytes of [umc-limit-1] remaining
+pcf.log:2026-12-07T10:46:58.589946200Z[36m [INFO][PCF][SMpolicy] [0mUMC: remaining usage of [umc-limit-1] stored in the UDR: 0 bytes
+pcf.log:2026-12-07T10:46:58.589966910Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99] throttled: 0 of 52428800 bytes of [umc-limit-1] remaining, Session-AMBR UL 1 Mbps DL 1 Mbps
+pcf.log:2026-12-07T10:46:58.589973800Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~9bdd312d-8f00-4afa-9314-a106c0703d99]: allowed usage of [umc-limit-1] exhausted, usage monitoring stopped
+smf.log:2026-12-07T10:46:27.624282559Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mUMC: install monitoring URR[9] for usage monitoring data [umc-limit-1] on UPF[af98c319-df56-4f73-93d2-5299c06d5c0e], volume threshold 26214400 bytes
+smf.log:2026-12-07T10:46:38.816609964Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mUMC: report accumulated usage of [umc-limit-1] to the PCF (US_RE): 26215208 bytes (UL 0, DL 26215208)
+smf.log:2026-12-07T10:46:38.821665501Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mUMC: update monitoring URR[9] for usage monitoring data [umc-limit-1] on UPF[af98c319-df56-4f73-93d2-5299c06d5c0e], volume threshold 26213592 bytes
+smf.log:2026-12-07T10:46:38.821683701Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mSession-AMBR QER[1] on UPF[af98c319-df56-4f73-93d2-5299c06d5c0e] updated: UL 10 Mbps DL 10 Mbps
+smf.log:2026-12-07T10:46:38.829048257Z[36m [INFO][SMF][PduSess] [0mAMF initiated Session-AMBR modification for SMContext[urn:uuid:eba8b1e6-6418-4b6c-bf38-0f225d224f47]
+smf.log:2026-12-07T10:46:58.585102032Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mUMC: report accumulated usage of [umc-limit-1] to the PCF (US_RE): 26214000 bytes (UL 0, DL 26214000)
+smf.log:2026-12-07T10:46:58.590466599Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mUMC: no new threshold for usage monitoring data [umc-limit-1] from the PCF, usage monitoring stopped
+smf.log:2026-12-07T10:46:58.590526889Z[36m [INFO][SMF][PduSess][pdu_session_id:4][supi:imsi-208930000000001] [0mSession-AMBR QER[1] on UPF[af98c319-df56-4f73-93d2-5299c06d5c0e] updated: UL 1 Mbps DL 1 Mbps
+smf.log:2026-12-07T10:46:58.593148067Z[36m [INFO][SMF][PduSess] [0mAMF initiated Session-AMBR modification for SMContext[urn:uuid:eba8b1e6-6418-4b6c-bf38-0f225d224f47]

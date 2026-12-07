@@ -1,0 +1,10 @@
+individual QFI 5: 399.9961662659922 kbit/s
+individual QFI 6: 1001.360457273768 kbit/s
+Measuring simultaneous flows: DL
+two flows DL: QFI5=348.6863941688653 QFI6=919.861065868085 kbit/s
+Measuring simultaneous flows: UL
+two flows UL: QFI5=399.975291824791 QFI6=798.4365875988333 kbit/s
+updated Session-AMBR DL: QFI6=700.8856408812884 kbit/s
+removed flow MBR DL: remaining session cap=699.2169373609629 kbit/s
+DUAL_FLOW_PASS
+[   54.335011] reboot: Power down

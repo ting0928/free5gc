@@ -1,0 +1,26 @@
+diff --git a/config/pcfcfg.yaml b/config/pcfcfg.yaml
+index 185eff4e48f7ec6d322da08dbb58e93feb087586..42f9a1d5478735a2693cd3a4a8fbe83340d27724 100644
+--- a/config/pcfcfg.yaml
++++ b/config/pcfcfg.yaml
+@@ -46,6 +46,21 @@ configuration:
+         sessionAmbr:
+           uplink: 1 Mbps
+           downlink: 1 Mbps
++    # Profiles are checked in order. This profile matches one DNN and S-NSSAI.
++    throttlingProfiles:
++      - dnn: internet
++        snssai:
++          sst: 1
++          sd: "010203"
++        throttlingRules:
++          - remainingPercent: 50
++            sessionAmbr:
++              uplink: 10 Mbps
++              downlink: 10 Mbps
++          - remainingPercent: 0
++            sessionAmbr:
++              uplink: 1 Mbps
++              downlink: 1 Mbps
+ 
+ logger: # log output setting
+   enable: true # true or false

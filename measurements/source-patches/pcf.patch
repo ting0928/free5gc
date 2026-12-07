@@ -1,0 +1,644 @@
+diff --git a/internal/context/ue.go b/internal/context/ue.go
+index f637fd3261b86ffc68a205b43515cc8ae90b776b..4043d026952ddf24eea2ff78ff03adbbfa8fa3c1 100644
+--- a/internal/context/ue.go
++++ b/internal/context/ue.go
+@@ -32,7 +32,9 @@ type UeContext struct {
+ 	// SmPolicyMu protects the SmPolicyData map.
+ 	SmPolicyMu          sync.RWMutex
+ 	SmPolicyLifecycleMu sync.Mutex
+-	SmPolicyData        map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
++	// SmPolicyUsageMu serializes shared UDR usage-limit resets and settlements across sessions.
++	SmPolicyUsageMu sync.Mutex
++	SmPolicyData    map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
+ 	// App Session Related
+ 	// AppSessionIDGenerator uint64
+ 	AppSessionIDGenerator *idgenerator.IDGenerator
+diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
+index 7ade6bc91e53747734d6fd663aaa81a827dcb9f6..aa240a05b7559f6b9dc5379dc2138b8b96ecdfd5 100644
+--- a/internal/sbi/processor/smpolicy.go
++++ b/internal/sbi/processor/smpolicy.go
+@@ -419,7 +419,20 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
+ 	// Usage monitoring control at PDU session level (TS 29.512 clause 4.2.6.5.3.1)
+ 	if util.CheckSuppFeat(decision.SuppFeat, umcFeatureNumber) {
+-		if usage := findSessionUsage(&smData, request.SliceInfo, request.Dnn); usage != nil {
++		usage, resetErr := p.prepareSessionUsage(smPolicyData)
++		if resetErr != nil {
++			problemDetail := models.ProblemDetails{
++				Title:  "System failure",
++				Status: http.StatusInternalServerError,
++				Detail: resetErr.Error(),
++				Cause:  "SYSTEM_FAILURE",
++			}
++			logger.SmPolicyLog.Errorf("UMC: monthly reset persistence failed: %v", resetErr)
++			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++			c.JSON(http.StatusInternalServerError, problemDetail)
++			return
++		}
++		if usage != nil {
+ 			if threshold := applySessionUsagePolicy(&decision, decision.SessRules[SessRuleId], usage,
+ 				smPolicyID); threshold > 0 {
+ 				logger.SmPolicyLog.Infof("UMC: session usage monitoring [%s] for SM policy [%s], "+
+diff --git a/internal/sbi/processor/usage_monitoring.go b/internal/sbi/processor/usage_monitoring.go
+index 0fdc28fb34871d712d41400fa80e142e7aa7919a..ffaa226902340f1e49c1cbccaa7bdc2934064db9 100644
+--- a/internal/sbi/processor/usage_monitoring.go
++++ b/internal/sbi/processor/usage_monitoring.go
+@@ -4,6 +4,7 @@ import (
+ 	"maps"
+ 	"slices"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/free5gc/openapi/models"
+ 	"github.com/free5gc/pcf/internal/util"
+@@ -17,8 +18,20 @@ type sessionUsage struct {
+ 	LimitID   string
+ 	UmLevel   models.Udr_DR_UsageMonLevel
+ 	Scopes    map[string]models.Udr_DR_UsageMonDataScope
++	Dnn       string
++	SliceInfo *models.Snssai
+ 	Limit     int64 // total volume of the usage limit, in bytes
+ 	Remaining int64 // remaining allowed total volume, in bytes
++
++	ResetTime *time.Time
++	ResetIds  []string
++
++	// ResetNeeded means the newly computed ResetTime and remaining usage must be
++	// persisted before this usage can be used for a new policy.
++	ResetNeeded bool
++	// ResetPending means a report belongs to a policy snapshot from a period that
++	// has ended. It must not debit the newly started period.
++	ResetPending bool
+ }
+ 
+ // findSessionUsage returns the PDU session level usage limit applying to the S-NSSAI and DNN of a
+@@ -32,6 +45,15 @@ func findSessionUsage(
+ 	smData *models.Udr_DR_SmPolicyData,
+ 	sliceInfo *models.Snssai,
+ 	dnn string,
++) *sessionUsage {
++	return findSessionUsageAt(smData, sliceInfo, dnn, time.Now())
++}
++
++func findSessionUsageAt(
++	smData *models.Udr_DR_SmPolicyData,
++	sliceInfo *models.Snssai,
++	dnn string,
++	now time.Time,
+ ) *sessionUsage {
+ 	if smData == nil || len(smData.UmDataLimits) == 0 {
+ 		return nil
+@@ -47,6 +69,11 @@ func findSessionUsage(
+ 			continue
+ 		}
+ 		if limit.UsageLimit == nil || limit.UsageLimit.TotalVolume <= 0 {
++			// gtp5g on this branch has no duration measurement implementation.
++			// A duration-only limit must not be advertised as monitored.
++			continue
++		}
++		if _, monthly := monthlyResetPeriod(limit); monthly && !usageLimitActive(limit, now) {
+ 			continue
+ 		}
+ 
+@@ -55,11 +82,50 @@ func findSessionUsage(
+ 			limitID = key
+ 		}
+ 		usage := &sessionUsage{
+-			LimitID: limitID, UmLevel: limit.UmLevel, Scopes: limit.Scopes,
+-			Limit: limit.UsageLimit.TotalVolume, Remaining: limit.UsageLimit.TotalVolume,
++			LimitID:   limitID,
++			UmLevel:   limit.UmLevel,
++			Scopes:    limit.Scopes,
++			Dnn:       dnn,
++			SliceInfo: sliceInfo,
++			Limit:     limit.UsageLimit.TotalVolume,
++			Remaining: limit.UsageLimit.TotalVolume,
+ 		}
+-		// Remaining allowed usage takes precedence over the configured limit.
+-		if remain, ok := smData.UmData[limitID]; ok && remain.AllowedUsage != nil {
++
++		remain, hasRemain := smData.UmData[limitID]
++		if hasRemain {
++			usage.ResetIds = append([]string(nil), remain.ResetIds...)
++			if remain.ResetTime != nil {
++				resetTime := remain.ResetTime.UTC()
++				usage.ResetTime = &resetTime
++			}
++		}
++
++		if resetPeriod, ok := monthlyResetPeriod(limit); ok {
++			nextReset := nextMonthlyReset(resetPeriod, now)
++			switch {
++			case usage.ResetTime != nil && usage.ResetTime.After(now):
++				if hasRemain && remain.AllowedUsage != nil {
++					usage.Remaining = max(remain.AllowedUsage.TotalVolume, 0)
++				}
++			case hasRemain && remain.AllowedUsage != nil:
++				// ResetTime is absent or in the past. The old policy snapshot
++				// cannot debit the new period.
++				usage.ResetPending = true
++				usage.Remaining = usage.Limit
++				usage.ResetTime = nextReset
++				usage.ResetNeeded = true
++			default:
++				// The first access has no prior usage to reset. Persist the
++				// computed future reset time so reconnects observe one schedule.
++				if hasRemain && usage.ResetTime != nil {
++					usage.ResetPending = true
++				}
++				usage.ResetTime = nextReset
++				usage.ResetNeeded = true
++			}
++		} else if hasRemain && remain.AllowedUsage != nil {
++			// Preserve the existing volume-only behavior when no reset period
++			// is configured.
+ 			usage.Remaining = max(remain.AllowedUsage.TotalVolume, 0)
+ 		}
+ 		return usage
+diff --git a/internal/sbi/processor/usage_monitoring_test.go b/internal/sbi/processor/usage_monitoring_test.go
+index 9dbdce83dc9cde9871083da209f89b0d3f34c584..f038c8da1f37e3d62e33a3fdeb230175ced81218 100644
+--- a/internal/sbi/processor/usage_monitoring_test.go
++++ b/internal/sbi/processor/usage_monitoring_test.go
+@@ -2,6 +2,7 @@ package processor
+ 
+ import (
+ 	"testing"
++	"time"
+ 
+ 	"github.com/free5gc/openapi/models"
+ )
+@@ -96,6 +97,10 @@ func TestFindSessionUsage(t *testing.T) {
+ 			if got == nil {
+ 				t.Fatal("expected a usage limit, got nil")
+ 			}
++			if got.Dnn != tt.dnn || got.SliceInfo != tt.slice {
++				t.Errorf("scope = DNN %q, S-NSSAI %+v; want DNN %q, S-NSSAI %+v",
++					got.Dnn, got.SliceInfo, tt.dnn, tt.slice)
++			}
+ 			if got.LimitID != "umc-limit-1" {
+ 				t.Errorf("LimitID = %q, want umc-limit-1", got.LimitID)
+ 			}
+@@ -108,3 +113,86 @@ func TestFindSessionUsage(t *testing.T) {
+ 		})
+ 	}
+ }
++func TestMonthlyUsageResetBoundaries(t *testing.T) {
++	slice := &models.Snssai{Sst: 1, Sd: "010203"}
++	start := time.Date(2026, time.January, 31, 12, 0, 0, 0, time.UTC)
++	period := &models.Udr_DR_TimePeriod{Period: models.Udr_DR_Periodicity_MONTHLY}
++	limit := models.Udr_DR_UsageMonDataLimit{
++		LimitId:     "monthly",
++		UmLevel:     models.Udr_DR_UsageMonLevel_SESSION_LEVEL,
++		StartDate:   &start,
++		ResetPeriod: period,
++		UsageLimit:  &models.Nef_UsageThreshold{TotalVolume: 5000},
++	}
++
++	t.Run("no rollover before boundary", func(t *testing.T) {
++		reset := time.Date(2027, time.January, 31, 12, 0, 0, 0, time.UTC)
++		smData := &models.Udr_DR_SmPolicyData{
++			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
++			UmData: map[string]models.Udr_DR_UsageMonData{
++				"monthly": {
++					LimitId:      "monthly",
++					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: 1000},
++					ResetTime:    &reset,
++				},
++			},
++		}
++		got := findSessionUsageAt(smData, slice, "internet",
++			time.Date(2027, time.January, 30, 12, 0, 0, 0, time.UTC))
++		if got == nil || got.Remaining != 1000 || got.ResetPending {
++			t.Fatalf("unexpected pre-boundary usage: %+v", got)
++		}
++	})
++
++	t.Run("rollover at boundary", func(t *testing.T) {
++		reset := time.Date(2027, time.January, 31, 12, 0, 0, 0, time.UTC)
++		smData := &models.Udr_DR_SmPolicyData{
++			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
++			UmData: map[string]models.Udr_DR_UsageMonData{
++				"monthly": {
++					LimitId:      "monthly",
++					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: 1000},
++					ResetTime:    &reset,
++				},
++			},
++		}
++		got := findSessionUsageAt(smData, slice, "internet", reset)
++		if got == nil || got.Remaining != 5000 || !got.ResetPending || !got.ResetNeeded {
++			t.Fatalf("unexpected boundary usage: %+v", got)
++		}
++		wantNext := time.Date(2027, time.February, 28, 12, 0, 0, 0, time.UTC)
++		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
++			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
++		}
++	})
++
++	t.Run("first access persists future boundary", func(t *testing.T) {
++		smData := &models.Udr_DR_SmPolicyData{
++			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
++		}
++		got := findSessionUsageAt(smData, slice, "internet",
++			time.Date(2026, time.February, 1, 0, 0, 0, 0, time.UTC))
++		if got == nil || got.Remaining != 5000 || !got.ResetNeeded || got.ResetPending {
++			t.Fatalf("unexpected first-access usage: %+v", got)
++		}
++		wantNext := time.Date(2026, time.February, 28, 12, 0, 0, 0, time.UTC)
++		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
++			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
++		}
++	})
++	t.Run("first access after a missed boundary", func(t *testing.T) {
++		smData := &models.Udr_DR_SmPolicyData{
++			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
++		}
++		got := findSessionUsageAt(smData, slice, "internet",
++			time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC))
++		if got == nil || got.Remaining != 5000 || !got.ResetNeeded || got.ResetPending {
++			t.Fatalf("unexpected post-boundary first-access usage: %+v", got)
++		}
++		wantNext := time.Date(2026, time.March, 31, 12, 0, 0, 0, time.UTC)
++		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
++			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
++		}
++	})
++
++}
+diff --git a/internal/sbi/processor/usage_policy.go b/internal/sbi/processor/usage_policy.go
+index e94014ff35f2c91424478e21edea6a167d4d3f1d..54609d781081c76ad2c206cb9dfb5884ea62a353 100644
+--- a/internal/sbi/processor/usage_policy.go
++++ b/internal/sbi/processor/usage_policy.go
+@@ -66,7 +66,7 @@ func applySessionUsagePolicy(
+ 	decision *models.Pcf_SMPolCtrl_SmPolicyDecision, sessRule *models.Pcf_SMPolCtrl_SessionRule,
+ 	usage *sessionUsage, smPolicyID string,
+ ) int64 {
+-	rules := factory.PcfConfig.GetThrottlingRules()
++	rules := factory.PcfConfig.GetThrottlingRulesForSession(usage.Dnn, usage.SliceInfo)
+ 	if ambr := throttledSessionAmbr(usage, rules); ambr != nil &&
+ 		(sessRule.AuthSessAmbr == nil || *sessRule.AuthSessAmbr != *ambr) {
+ 		sessRule.AuthSessAmbr = ambr
+@@ -116,10 +116,17 @@ func (p *Processor) handleAccumulatedUsage(
+ 	smPolicy *pcf_context.UeSmPolicyData, smPolicyID string,
+ 	reports []models.Pcf_SMPolCtrl_AccuUsageReport, before smPolicyDecisionSnapshot,
+ ) error {
++	smPolicy.PcfUe.SmPolicyUsageMu.Lock()
++	defer smPolicy.PcfUe.SmPolicyUsageMu.Unlock()
++
+ 	decision, policyContext := smPolicy.PolicyDecision, smPolicy.PolicyContext
+ 	sessRule := decision.SessRules[sessionRuleID(policyContext.PduSessionId)]
+ 	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
+ 	settled := usage
++	if usage != nil && usage.ResetPending {
++		logger.SmPolicyLog.Infof("UMC: SM policy [%s]: ignoring usage from before monthly reset boundary", smPolicyID)
++		return nil
++	}
+ 	if usage != nil {
+ 		copy := *usage
+ 		settled = &copy
+@@ -157,7 +164,7 @@ func usageAfterReports(
+ 	}
+ 	policyContext := smPolicy.PolicyContext
+ 	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
+-	if usage == nil {
++	if usage == nil || usage.ResetPending {
+ 		return nil
+ 	}
+ 	settled := *usage
+@@ -176,6 +183,9 @@ func usageAfterReports(
+ func (p *Processor) settleUsageAtDeletion(
+ 	smPolicy *pcf_context.UeSmPolicyData, reports []models.Pcf_SMPolCtrl_AccuUsageReport,
+ ) error {
++	smPolicy.PcfUe.SmPolicyUsageMu.Lock()
++	defer smPolicy.PcfUe.SmPolicyUsageMu.Unlock()
++
+ 	usage := usageAfterReports(smPolicy, reports)
+ 	if usage == nil {
+ 		return nil
+@@ -195,6 +205,8 @@ func remainingUsageData(usage *sessionUsage) models.Udr_DR_UsageMonData {
+ 		Scopes:       usage.Scopes,
+ 		UmLevel:      usage.UmLevel,
+ 		AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: usage.Remaining},
++		ResetTime:    usage.ResetTime,
++		ResetIds:     usage.ResetIds,
+ 	}
+ }
+ 
+diff --git a/internal/sbi/processor/usage_policy_test.go b/internal/sbi/processor/usage_policy_test.go
+index b8778c14a0b04af0efddc88aa514f142b90ffb41..79ec43a47570642da51eb0f73a6537c58df81783 100644
+--- a/internal/sbi/processor/usage_policy_test.go
++++ b/internal/sbi/processor/usage_policy_test.go
+@@ -189,3 +189,52 @@ func TestReprovidedUsageMonitoringDataInUpdate(t *testing.T) {
+ 		t.Errorf("update %s does not carry the usage monitoring data", updated)
+ 	}
+ }
++
++func TestApplySessionUsagePolicyUsesScopedRulesAndFallback(t *testing.T) {
++	scopedRules := []factory.ThrottlingRule{
++		{RemainingPercent: 75, SessionAmbr: factory.SessionAmbr{Uplink: "4 Mbps", Downlink: "4 Mbps"}},
++		{RemainingPercent: 0, SessionAmbr: factory.SessionAmbr{Uplink: "2 Mbps", Downlink: "2 Mbps"}},
++	}
++	withUsageMonitoring := func(t *testing.T) {
++		t.Helper()
++		saved := factory.PcfConfig
++		factory.PcfConfig = &factory.Config{Configuration: &factory.Configuration{
++			UsageMonitoring: &factory.UsageMonitoring{
++				ThrottlingRules:    testThrottlingRules,
++				ThrottlingProfiles: []factory.ThrottlingProfile{{Dnn: "internet", Snssai: &models.Snssai{Sst: 1, Sd: "010203"}, ThrottlingRules: scopedRules}},
++			},
++		}}
++		t.Cleanup(func() { factory.PcfConfig = saved })
++	}
++
++	t.Run("matching DNN and S-NSSAI use the profile", func(t *testing.T) {
++		withUsageMonitoring(t)
++		decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
++		sessRule := &models.Pcf_SMPolCtrl_SessionRule{}
++		usage := &sessionUsage{
++			Limit:     testLimit,
++			Remaining: testLimit * 3 / 4,
++			Dnn:       "INTERNET",
++			SliceInfo: &models.Snssai{Sst: 1, Sd: "010203"},
++		}
++		if threshold := applySessionUsagePolicy(decision, sessRule, usage, "p"); threshold != testLimit*3/4 {
++			t.Fatalf("threshold = %d, want %d", threshold, testLimit*3/4)
++		}
++		if sessRule.AuthSessAmbr == nil || sessRule.AuthSessAmbr.Downlink != "4 Mbps" {
++			t.Fatalf("Session-AMBR = %+v, want 4 Mbps", sessRule.AuthSessAmbr)
++		}
++	})
++
++	t.Run("nonmatching session uses the default rules", func(t *testing.T) {
++		withUsageMonitoring(t)
++		decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
++		sessRule := &models.Pcf_SMPolCtrl_SessionRule{}
++		usage := &sessionUsage{Limit: testLimit, Remaining: testLimit, Dnn: "ims"}
++		if threshold := applySessionUsagePolicy(decision, sessRule, usage, "p"); threshold != testLimit/2 {
++			t.Fatalf("threshold = %d, want %d", threshold, testLimit/2)
++		}
++		if sessRule.AuthSessAmbr != nil {
++			t.Fatalf("Session-AMBR = %+v, want unchanged", sessRule.AuthSessAmbr)
++		}
++	})
++}
+diff --git a/pkg/factory/usage_monitoring.go b/pkg/factory/usage_monitoring.go
+index 3a9f6af1a81aa2601a54cc28b0ef703d1a0d8940..e4a9e4a003f3c4246da2b2a36a6d159433f482a0 100644
+--- a/pkg/factory/usage_monitoring.go
++++ b/pkg/factory/usage_monitoring.go
+@@ -3,6 +3,9 @@ package factory
+ import (
+ 	"fmt"
+ 	"regexp"
++	"strings"
++
++	"github.com/free5gc/openapi/models"
+ )
+ 
+ // UsageMonitoring configures the policy the PCF applies with usage monitoring control (TS 29.512
+@@ -12,6 +15,17 @@ type UsageMonitoring struct {
+ 	// ThrottlingRules apply each a Session-AMBR once the remaining allowed usage is down to a
+ 	// percentage of the usage limit. The rule with the lowest percentage reached applies.
+ 	ThrottlingRules []ThrottlingRule `yaml:"throttlingRules,omitempty" valid:"-"`
++	// ThrottlingProfiles are checked in order. The first profile whose DNN and S-NSSAI match
++	// selects its complete throttling rule list.
++	ThrottlingProfiles []ThrottlingProfile `yaml:"throttlingProfiles,omitempty" valid:"-"`
++}
++
++// ThrottlingProfile applies a complete throttling rule list to a DNN, an S-NSSAI, or both.
++// Profiles with the same scope are invalid. Overlapping scopes use declaration order.
++type ThrottlingProfile struct {
++	Dnn             string           `yaml:"dnn,omitempty" valid:"-"`
++	Snssai          *models.Snssai   `yaml:"snssai,omitempty" valid:"-"`
++	ThrottlingRules []ThrottlingRule `yaml:"throttlingRules,omitempty" valid:"-"`
+ }
+ 
+ // ThrottlingRule is the Session-AMBR enforced once the remaining allowed usage is down to
+@@ -30,31 +44,89 @@ type SessionAmbr struct {
+ // bitRatePattern is the pattern of the BitRate data type (TS 29.571 table 5.5.2-1).
+ var bitRatePattern = regexp.MustCompile(`^\d+(\.\d+)? (bps|Kbps|Mbps|Gbps|Tbps)$`)
+ 
++var sdPattern = regexp.MustCompile(`^[0-9A-Fa-f]{6}$`)
++
+ func (u *UsageMonitoring) validate() error {
++	if err := validateThrottlingRules("usageMonitoring.throttlingRules", u.ThrottlingRules); err != nil {
++		return err
++	}
++
++	seenScopes := make(map[string]struct{}, len(u.ThrottlingProfiles))
++	for i, profile := range u.ThrottlingProfiles {
++		if profile.Dnn == "" && profile.Snssai == nil {
++			return fmt.Errorf("usageMonitoring.throttlingProfiles[%d]: dnn or snssai is required", i)
++		}
++		if snssai := profile.Snssai; snssai != nil {
++			if snssai.Sst < 0 || snssai.Sst > 255 {
++				return fmt.Errorf("usageMonitoring.throttlingProfiles[%d].snssai.sst %d not in 0..255",
++					i, snssai.Sst)
++			}
++			if snssai.Sd != "" && !sdPattern.MatchString(snssai.Sd) {
++				return fmt.Errorf("usageMonitoring.throttlingProfiles[%d].snssai.sd %q is not a 3-byte hex string",
++					i, snssai.Sd)
++			}
++		}
++		scopeKey := profile.scopeKey()
++		if _, ok := seenScopes[scopeKey]; ok {
++			return fmt.Errorf("usageMonitoring.throttlingProfiles[%d]: scope is repeated", i)
++		}
++		seenScopes[scopeKey] = struct{}{}
++		if err := validateThrottlingRules(
++			fmt.Sprintf("usageMonitoring.throttlingProfiles[%d].throttlingRules", i),
++			profile.ThrottlingRules,
++		); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func validateThrottlingRules(path string, rules []ThrottlingRule) error {
+ 	seen := make(map[int64]bool)
+-	for i, rule := range u.ThrottlingRules {
++	for i, rule := range rules {
+ 		if rule.RemainingPercent < 0 || rule.RemainingPercent > 100 {
+-			return fmt.Errorf("usageMonitoring.throttlingRules[%d]: remainingPercent %d not in 0..100",
+-				i, rule.RemainingPercent)
++			return fmt.Errorf("%s[%d]: remainingPercent %d not in 0..100",
++				path, i, rule.RemainingPercent)
+ 		}
+ 		if seen[rule.RemainingPercent] {
+-			return fmt.Errorf("usageMonitoring.throttlingRules[%d]: remainingPercent %d repeated",
+-				i, rule.RemainingPercent)
++			return fmt.Errorf("%s[%d]: remainingPercent %d repeated",
++				path, i, rule.RemainingPercent)
+ 		}
+ 		seen[rule.RemainingPercent] = true
+ 		for name, bitRate := range map[string]string{
+ 			"uplink": rule.SessionAmbr.Uplink, "downlink": rule.SessionAmbr.Downlink,
+ 		} {
+ 			if !bitRatePattern.MatchString(bitRate) {
+-				return fmt.Errorf("usageMonitoring.throttlingRules[%d]: sessionAmbr.%s %q is not a bit rate "+
+-					"such as \"1 Mbps\"", i, name, bitRate)
++				return fmt.Errorf("%s[%d]: sessionAmbr.%s %q is not a bit rate "+
++					"such as \"1 Mbps\"", path, i, name, bitRate)
+ 			}
+ 		}
+ 	}
+ 	return nil
+ }
+ 
+-// GetThrottlingRules returns the throttling rules of usage monitoring, none if not configured.
++func (p ThrottlingProfile) scopeKey() string {
++	key := strings.ToLower(p.Dnn) + "|"
++	if p.Snssai != nil {
++		key += fmt.Sprintf("%d|%s", p.Snssai.Sst, strings.ToLower(p.Snssai.Sd))
++	}
++	return key
++}
++
++func (p ThrottlingProfile) matches(dnn string, snssai *models.Snssai) bool {
++	if p.Dnn != "" && !strings.EqualFold(p.Dnn, dnn) {
++		return false
++	}
++	if p.Snssai == nil {
++		return true
++	}
++	if snssai == nil || p.Snssai.Sst != snssai.Sst {
++		return false
++	}
++	return p.Snssai.Sd == "" || strings.EqualFold(p.Snssai.Sd, snssai.Sd)
++}
++
++// GetThrottlingRules returns the unscoped throttling rules of usage monitoring, none if not configured.
+ func (c *Config) GetThrottlingRules() []ThrottlingRule {
+ 	if c == nil {
+ 		return nil
+@@ -66,3 +138,23 @@ func (c *Config) GetThrottlingRules() []ThrottlingRule {
+ 	}
+ 	return c.Configuration.UsageMonitoring.ThrottlingRules
+ }
++
++// GetThrottlingRulesForSession returns the first matching scoped profile, or the unscoped rules
++// when no profile matches the session's DNN and S-NSSAI.
++func (c *Config) GetThrottlingRulesForSession(dnn string, snssai *models.Snssai) []ThrottlingRule {
++	if c == nil {
++		return nil
++	}
++	c.RLock()
++	defer c.RUnlock()
++	if c.Configuration == nil || c.Configuration.UsageMonitoring == nil {
++		return nil
++	}
++	usageMonitoring := c.Configuration.UsageMonitoring
++	for _, profile := range usageMonitoring.ThrottlingProfiles {
++		if profile.matches(dnn, snssai) {
++			return profile.ThrottlingRules
++		}
++	}
++	return usageMonitoring.ThrottlingRules
++}
+diff --git a/internal/sbi/processor/usage_reset.go b/internal/sbi/processor/usage_reset.go
+new file mode 100644
+index 0000000..b07df3a
+--- /dev/null
++++ b/internal/sbi/processor/usage_reset.go
+@@ -0,0 +1,72 @@
++package processor
++
++import (
++	"time"
++
++	"github.com/free5gc/openapi/models"
++	pcf_context "github.com/free5gc/pcf/internal/context"
++)
++
++// TS 29.519 requires startDate when resetPeriod is present.
++func monthlyResetPeriod(limit models.Udr_DR_UsageMonDataLimit) (time.Time, bool) {
++	if limit.ResetPeriod == nil || limit.ResetPeriod.Period != models.Udr_DR_Periodicity_MONTHLY ||
++		limit.StartDate == nil {
++		return time.Time{}, false
++	}
++	return *limit.StartDate, true
++}
++
++func usageLimitActive(limit models.Udr_DR_UsageMonDataLimit, now time.Time) bool {
++	now = now.UTC()
++	if limit.StartDate != nil && now.Before(limit.StartDate.UTC()) {
++		return false
++	}
++	if limit.EndDate != nil && !now.Before(limit.EndDate.UTC()) {
++		return false
++	}
++	start, monthly := monthlyResetPeriod(limit)
++	if monthly && limit.ResetPeriod.MaxNumPeriod > 0 {
++		expires := addCalendarMonths(start, int(limit.ResetPeriod.MaxNumPeriod))
++		if !now.Before(expires) {
++			return false
++		}
++	}
++	return true
++}
++
++// Clamp January 31 to February 28 or 29 without moving the March anchor.
++func nextMonthlyReset(start, now time.Time) *time.Time {
++	now = now.In(start.Location())
++	period := max(1, 12*(now.Year()-start.Year())+int(now.Month()-start.Month()))
++	candidate := addCalendarMonths(start, period)
++	if !candidate.After(now) {
++		candidate = addCalendarMonths(start, period+1)
++	}
++	return &candidate
++}
++
++func addCalendarMonths(anchor time.Time, periods int) time.Time {
++	first := time.Date(anchor.Year(), anchor.Month(), 1, anchor.Hour(), anchor.Minute(), anchor.Second(), anchor.Nanosecond(), anchor.Location()).AddDate(0, periods, 0)
++	day := anchor.Day()
++	lastDay := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, first.Location()).Day()
++	if day > lastDay {
++		day = lastDay
++	}
++	return time.Date(first.Year(), first.Month(), day, anchor.Hour(), anchor.Minute(), anchor.Second(), anchor.Nanosecond(), first.Location())
++}
++
++func (p *Processor) prepareSessionUsage(smPolicy *pcf_context.UeSmPolicyData) (*sessionUsage, error) {
++	smPolicy.PcfUe.SmPolicyUsageMu.Lock()
++	defer smPolicy.PcfUe.SmPolicyUsageMu.Unlock()
++
++	usage := findSessionUsage(smPolicy.SmPolicyData, smPolicy.PolicyContext.SliceInfo, smPolicy.PolicyContext.Dnn)
++	if usage == nil || !usage.ResetNeeded {
++		return usage, nil
++	}
++	if err := p.storeRemainingUsage(smPolicy, usage); err != nil {
++		return nil, err
++	}
++	usage.ResetNeeded = false
++	usage.ResetPending = false
++	return usage, nil
++}
+diff --git a/pkg/factory/usage_monitoring_test.go b/pkg/factory/usage_monitoring_test.go
+new file mode 100644
+index 0000000..f206a81
+--- /dev/null
++++ b/pkg/factory/usage_monitoring_test.go
+@@ -0,0 +1,23 @@
++package factory
++
++import (
++	"testing"
++
++	"github.com/free5gc/openapi/models"
++)
++
++func TestUsageMonitoringValidateRejectsAmbiguousProfiles(t *testing.T) {
++	monitoring := &UsageMonitoring{ThrottlingProfiles: []ThrottlingProfile{
++		{Dnn: "internet", Snssai: &models.Snssai{Sst: 1, Sd: "010203"}},
++		{Dnn: "INTERNET", Snssai: &models.Snssai{Sst: 1, Sd: "010203"}},
++	}}
++	if err := monitoring.validate(); err == nil {
++		t.Fatal("expected repeated profile scope to be rejected")
++	}
++}
++
++func TestUsageMonitoringValidateRejectsProfileWithoutScope(t *testing.T) {
++	if err := (&UsageMonitoring{ThrottlingProfiles: []ThrottlingProfile{{}}}).validate(); err == nil {
++		t.Fatal("expected profile without DNN or S-NSSAI to be rejected")
++	}
++}

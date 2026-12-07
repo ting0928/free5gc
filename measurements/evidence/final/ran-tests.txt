@@ -1,0 +1,4 @@
+?   	github.com/free-ran-ue/free-ran-ue/v2/constant	[no test files]
+ok  	github.com/free-ran-ue/free-ran-ue/v2/gnb	0.010s
+ok  	github.com/free-ran-ue/free-ran-ue/v2/n1	0.004s
+ok  	github.com/free-ran-ue/free-ran-ue/v2/ue	0.004s
