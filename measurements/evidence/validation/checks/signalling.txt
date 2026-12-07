@@ -1,0 +1,3 @@
+10 Mbps UL/DL: NAS+NGAP request #115, NGAP response #116, NAS complete #119, session 4, SEID/QER (1, 1)
+1 Mbps UL/DL: NAS+NGAP request #418, NGAP response #419, NAS complete #424, session 4, SEID/QER (1, 1)
+Receiver medians (Mbps): 20.00, 10.00, 1.00

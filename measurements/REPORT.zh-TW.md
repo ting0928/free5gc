@@ -1,5 +1,7 @@
 # free5GC 訂閱用量控制：同一個 PDU session 的兩次降速
 
+此報告保留原始交付的數據。後續重跑、ULCL 與核心限速驗收見 [最終驗收清單](VALIDATION.md)。
+
 測試 UE 連續下載 50 秒。接收端依序量到 **20.005、9.998、0.999 Mbps**。兩次變更都保留 PDU session 4，沒有靠斷線重建來改速率。UE 與 gNB 收到的上下行 Session-AMBR，均與 UPF 上同一條 QER 的上下行 MBR 相符。[封包與 QER 驗證](evidence/live/signalling.txt)；[接收端結果](evidence/live/analysis.txt)。
 
 用交付版本的 PCF、SMF 和模擬器另跑一次 50 秒，三段中位數為 **20.001、10.001、0.999 Mbps**。同一個 session 再次完成兩次 NAS 與 NGAP 修改。以下圖表取自第一次觀測，沒有將不同次的控制面與接收端時間混算。[交付版本的流量](evidence/final/analysis.txt)、[訊號](evidence/final/signalling.txt)、[執行檔 SHA-256](evidence/final/versions.txt)。

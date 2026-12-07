@@ -1,0 +1,24 @@
+af77ae3424d4a6b814353a063df87ab0112f2f7720e2fcd06b933935076ab618  /home/star/umc-validation.4xLBtgMp/core/bin/pcf
+af77ae3424d4a6b814353a063df87ab0112f2f7720e2fcd06b933935076ab618  /home/star/umc-validation.4xLBtgMp/config-case/bin/pcf
+Profile internet/1-010203: 8 Mbps UL/DL. Default: 10 Mbps UL/DL.
+{
+  "SEID": 1,
+  "ID": 1,
+  "MBR": {
+    "ULHigh": 31,
+    "ULLow": 64,
+    "UL_Kbps": 8000,
+    "DLHigh": 31,
+    "DLLow": 64,
+    "DL_Kbps": 8000
+  }
+}
+2026-12-07T14:25:53.960394938Z[36m [INFO][PCF][SMpolicy] [0mUMC: SM policy [imsi-208930000000001-4~67b050c4-55ff-4254-a0cf-8d27daf5e099] throttled: 26213592 of 52428800 bytes of [umc-limit-1] remaining, Session-AMBR UL 8 Mbps DL 8 Mbps
+2026/12/07 14:25:53 [36m[INFO][36m[UE][PDU][0m PDU session AMBR updated: SessAMBR[UL:8*1M,DL:8*1M]
+2026/12/07 14:25:53 [36m[INFO][36m[GNB][NGAP][0m Applied PDU session AMBR amfUeNgapId 1 ranUeNgapId 1 pduSessionId 4 ul=8000000 bps dl=8000000 bps
+[
+  8.007504913584885,
+  7.999951874654976,
+  7.995920207506236
+]
+CONFIG_PROFILE_PASS

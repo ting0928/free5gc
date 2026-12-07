@@ -1,0 +1,2 @@
+ok  	github.com/free5gc/smf/internal/context	1.100s
+ok  	github.com/free5gc/smf/internal/sbi/processor	5.587s

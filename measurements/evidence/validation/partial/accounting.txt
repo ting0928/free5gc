@@ -1,0 +1,1 @@
+partial-release: receiver 17502000; threshold 0; terminal 17504029; UDR debit 17504029; UDR and reconnect 34924771; URR minus receiver 2029 bytes (0.01159%)

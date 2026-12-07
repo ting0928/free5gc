@@ -35,6 +35,14 @@ log/
 !/measurements/evidence/monthly/seed.log
 !/measurements/evidence/monthly/udr-patch.log
 !/measurements/evidence/step5-partial/partial.pcap
+!/measurements/evidence/validation/live/policy.log
+!/measurements/evidence/validation/live/regression.pcap
+!/measurements/evidence/validation/live/seed.log
+!/measurements/evidence/validation/live/terminal.log
+!/measurements/evidence/validation/live/udr-patch.log
+!/measurements/evidence/validation/ulcl/control.pcap
+!/measurements/evidence/validation/ulcl/gtp.pcap
+!/measurements/evidence/validation/partial/control.pcap
 
 # build
 bin/

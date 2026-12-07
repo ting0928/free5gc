@@ -1,0 +1,7 @@
+GTP-U to primary 10.0.3.2: 29200 packets, 17500800 receiver bytes
+GTP-U to edge 10.0.4.2: 24430 packets, 14618400 receiver bytes
+Frame 3: 10.0.5.2 URR 9, initial threshold 26214400 bytes
+Frame 225: 10.0.5.2 URR 9, VOLTH 26214969 bytes
+Frame 324: 10.0.5.2 URR 9, TERMR 5928631 bytes
+UDR before release 26213831, after release 20285200, sum of monitoring reports 32143600 bytes
+ULCL_ACCOUNTING_PASS

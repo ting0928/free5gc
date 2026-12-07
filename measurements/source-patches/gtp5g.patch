@@ -23,11 +23,55 @@ index a1e13797e0264fbb8c6e7553cc6dcd0cb456da8f..4101fc04355ab224a056284c9841584c
  ### Enable/Disable GTP-U Sequence Number (Default is enabled)
  Support GTP-U Sequence Number.
  
+diff --git a/include/genl_report.h b/include/genl_report.h
+index ecb48ea661b8be52562777a7cda2711da2917dd1..92054896862ed40c84506bf89a75bebd4e1f6c37 100644
+--- a/include/genl_report.h
++++ b/include/genl_report.h
+@@ -29,6 +29,7 @@ enum gtp5g_usage_report_attrs {
+     GTP5G_UR_START_TIME,
+     GTP5G_UR_END_TIME,
+     GTP5G_UR_SEID,
++    GTP5G_UR_DURATION_MEASUREMENT,
+ 
+     __GTP5G_UR_ATTR_MAX,
+ };
+@@ -58,9 +59,9 @@ int gtp5g_genl_get_usage_report(struct sk_buff *, struct genl_info *);
+ int gtp5g_genl_get_multi_usage_reports(struct sk_buff *, struct genl_info *);
+ int gtp5g_genl_get_usage_statistic(struct sk_buff *, struct genl_info *);
+ 
+-int gtp5g_genl_fill_ur(struct sk_buff *, struct usage_report *);
+-int gtp5g_genl_fill_usage_report(struct sk_buff *, u32, u32, u32, struct usage_report *);
+-int gtp5g_genl_fill_multi_usage_reports(struct sk_buff *, u32, u32, u32, struct usage_report **, u32);
++int gtp5g_genl_fill_ur(struct sk_buff *, struct usage_report *, struct nlattr **);
++int gtp5g_genl_fill_usage_report(struct sk_buff *, u32, u32, u32,
++    struct usage_report *, struct urr *, bool);
+ 
+ void convert_urr_to_report(struct urr *urr, struct VolumeMeasurement *, struct usage_report *);
+ void restore_urr_threshold_counter(struct urr *, const struct VolumeMeasurement *);
 diff --git a/include/pdr.h b/include/pdr.h
-index 8fbcd91170391f53775699c84fe841556cf91a55..84029c8f982574ad5beed81a64276cba1e77ed6c 100644
+index 8fbcd91170391f53775699c84fe841556cf91a55..4cff8c597cb19ebd5aaea0881f6ad08509c81478 100644
 --- a/include/pdr.h
 +++ b/include/pdr.h
-@@ -78,10 +78,11 @@ struct pdr {
+@@ -59,11 +59,17 @@ struct pdi {
+ };
+ 
+ #define QER_ID_SIZE sizeof(u32)
+-#define URR_ID_SIZE sizeof(u32)
++
++struct pdr_urr_ids {
++    struct rcu_head rcu;
++    u32 count;
++    u32 ids[];
++};
+ 
+ struct pdr_node {
+     struct hlist_node hlist;
+     struct pdr *pdr;
++    struct rcu_head rcu;
+ };
+ 
+ struct pdr {
+@@ -78,13 +84,13 @@ struct pdr {
      struct pdi *pdi;
      u32 *far_id;
      struct far __rcu *far;
@@ -39,9 +83,13 @@ index 8fbcd91170391f53775699c84fe841556cf91a55..84029c8f982574ad5beed81a64276cba
 +    struct qer __rcu *qer_session_ambr;
 +    struct qer __rcu *qer_flow;
      uint8_t ul_dl_gate;
-     u32 *urr_ids;
-     u32 urr_num;
-@@ -118,6 +119,9 @@ int find_urr_id_in_pdr(struct pdr *, u32);
+-    u32 *urr_ids;
+-    u32 urr_num;
++    struct pdr_urr_ids __rcu *urr_ids;
+     
+     /* deprecated: AF_UNIX socket for buffer */
+     struct sockaddr_un addr_unix;
+@@ -118,6 +124,9 @@ int find_urr_id_in_pdr(struct pdr *, u32);
  
  void pdr_append(u64, u16, struct pdr *, struct gtp5g_dev *);
  void pdr_update_hlist_table(struct pdr *, struct gtp5g_dev *);
@@ -102,8 +150,49 @@ index 0c20f38e58497035defd8b3ebadc3bae36de4546..2fbe42759c4d3c3de9e85b86ab5467c4
 +
 +#endif
 +
+diff --git a/include/urr.h b/include/urr.h
+index 26313438f47125a2b07f31b9ed8dfd878f8187cb..6676db941a32bcb4089b675efd43e3985b88ed57 100644
+--- a/include/urr.h
++++ b/include/urr.h
+@@ -68,6 +68,18 @@ struct Volume{
+     u64 downlinkVolume;
+ }; 
+ 
++enum urr_duration_state {
++    URR_DURATION_DISABLED,
++    URR_DURATION_WAITING,
++    URR_DURATION_RUNNING,
++};
++
++struct urr_duration {
++    spinlock_t lock;
++    enum urr_duration_state state;
++    u64 unreported_since_ns;
++};
++
+ struct urr {
+     struct hlist_node hlist_id;
+     u64 seid;
+@@ -76,6 +88,7 @@ struct urr {
+     u32 trigger;
+     u32 period;
+     u8  info;
++    struct urr_duration duration;
+ 
+     struct Volume volumethreshold;
+     struct Volume volumequota;
+@@ -113,6 +126,9 @@ void urr_quota_exhaust_action(struct urr *, struct gtp5g_dev *);
+ void urr_reverse_quota_exhaust_action(struct urr *, struct gtp5g_dev *);
+ 
+ void urr_context_delete(struct urr *);
++void urr_duration_configure(struct urr *, u8, u8);
++void urr_duration_packet(struct gtp5g_dev *, struct pdr *);
++u32 urr_duration_cut(struct urr *, bool);
+ struct urr *find_urr_by_id(struct gtp5g_dev *, u64, u32);
+ void urr_update(struct urr *, struct gtp5g_dev *);
+ void urr_append(u64, u32, struct urr *, struct gtp5g_dev *);
 diff --git a/src/genl/genl_pdr.c b/src/genl/genl_pdr.c
-index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa83e6b53f 100644
+index 5440a9221b50f0416092add606ed92b105b0e318..cce6049b40ca809a2ea036cd379333ba4d233347 100644
 --- a/src/genl/genl_pdr.c
 +++ b/src/genl/genl_pdr.c
 @@ -153,11 +153,13 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
@@ -120,7 +209,7 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
          return -ENODEV;
      }
  
-@@ -169,12 +171,14 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
+@@ -169,20 +171,22 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
          pdr_id = nla_get_u16(info->attrs[GTP5G_PDR_ID]);
      } else {
          rcu_read_unlock();
@@ -135,7 +224,8 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
          return -ENOENT;
      }
  
-@@ -183,6 +187,7 @@ int gtp5g_genl_del_pdr(struct sk_buff *skb, struct genl_info *info)
+-    del_related_urr_hash(gtp, pdr);
+     del_related_qer_hash(gtp, pdr);
      del_related_far_hash(gtp, pdr);
      pdr_context_delete(pdr);
      rcu_read_unlock();
@@ -143,7 +233,21 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
  
      return 0;
  }  
-@@ -309,7 +314,11 @@ out:
+@@ -275,6 +279,7 @@ int gtp5g_genl_dump_pdr(struct sk_buff *skb, struct netlink_callback *cb)
+     if (cb->args[5])
+         return 0;
+ 
++    rcu_read_lock();
+     list_for_each_entry_rcu(gtp, &gn->gtp5g_dev_list, list) {
+         if (last_gtp && last_gtp != gtp)
+             continue;
+@@ -304,12 +309,17 @@ int gtp5g_genl_dump_pdr(struct sk_buff *skb, struct netlink_callback *cb)
+     }
+     cb->args[5] = 1;
+ out:
++    rcu_read_unlock();
+     return skb->len;
+ }  
  
  int find_qer_id_in_pdr(struct pdr *pdr, u32 qer_id)
  {
@@ -156,7 +260,7 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
      for (i = 0; i < pdr->qer_num; i++) {
          if (pdr->qer_ids[i] == qer_id)
              return 1;
-@@ -317,39 +326,28 @@ int find_qer_id_in_pdr(struct pdr *pdr, u32 qer_id)
+@@ -317,75 +327,71 @@ int find_qer_id_in_pdr(struct pdr *pdr, u32 qer_id)
      return 0;
  }
  
@@ -203,37 +307,68 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
      return 0;
  }
  
-@@ -370,22 +368,24 @@ int find_urr_id_in_pdr(struct pdr *pdr, u32 urr_id)
+ int find_urr_id_in_pdr(struct pdr *pdr, u32 urr_id)
+ {
+-    int i = 0;
++    const struct pdr_urr_ids *urr_ids;
++    u32 i;
++    int found = 0;
+ 
+-    if (!pdr) 
++    if (!pdr)
+         return 0;
+ 
+-    for (i = 0; i < pdr->urr_num; i++) {
+-        if (pdr->urr_ids[i] == urr_id)
+-            return 1;
++    rcu_read_lock();
++    urr_ids = rcu_dereference(pdr->urr_ids);
++    for (i = 0; urr_ids && i < urr_ids->count; i++) {
++        if (urr_ids->ids[i] == urr_id) {
++            found = 1;
++            break;
++        }
+     }
+-    return 0;
++    rcu_read_unlock();
++    return found;
+ }
+ 
  static int set_pdr_urr_ids(struct pdr *pdr, u32 urr_id)
  {
-     u32 *new_urr_ids;
-+    u32 new_urr_num;
+-    u32 *new_urr_ids;
++    struct pdr_urr_ids *old = rcu_dereference(pdr->urr_ids);
++    struct pdr_urr_ids *new;
++    u32 count = old ? old->count : 0;
  
      if (find_urr_id_in_pdr(pdr, urr_id))
          return 0;
  
 -    new_urr_ids = kzalloc((++pdr->urr_num) * URR_ID_SIZE, GFP_ATOMIC);
-+    new_urr_num = pdr->urr_num + 1;
-+    new_urr_ids = kzalloc(new_urr_num * URR_ID_SIZE, GFP_ATOMIC);
-     if (!new_urr_ids)
+-    if (!new_urr_ids)
++    new = kmalloc(struct_size(new, ids, count + 1), GFP_ATOMIC);
++    if (!new)
          return -ENOMEM;
 -    
-+
-     if (pdr->urr_ids) {
+-    if (pdr->urr_ids) {
 -        memcpy(new_urr_ids, pdr->urr_ids, (pdr->urr_num - 1) * URR_ID_SIZE);
-+        memcpy(new_urr_ids, pdr->urr_ids, pdr->urr_num * URR_ID_SIZE);
-         kfree(pdr->urr_ids);
-     }
- 
--    new_urr_ids[pdr->urr_num - 1] = urr_id;
-+    new_urr_ids[pdr->urr_num] = urr_id;
-     pdr->urr_ids = new_urr_ids;
+-        kfree(pdr->urr_ids);
+-    }
 -
-+    pdr->urr_num = new_urr_num;
+-    new_urr_ids[pdr->urr_num - 1] = urr_id;
+-    pdr->urr_ids = new_urr_ids;
+-
++    if (old)
++        memcpy(new->ids, old->ids, count * sizeof(*new->ids));
++    new->ids[count] = urr_id;
++    new->count = count + 1;
++    rcu_assign_pointer(pdr->urr_ids, new);
++    if (old)
++        kfree_rcu(old, rcu);
      return 0;
  }
  
-@@ -396,8 +396,9 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+@@ -396,8 +402,9 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
      struct nlattr *hdr = nlmsg_attrdata(info->nlhdr, 0);
      int remaining = nlmsg_attrlen(info->nlhdr, 0);
      struct far *far;
@@ -245,7 +380,7 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
  
      pdr->seid = 0;
      pdr->ul_dl_gate = 0;
-@@ -441,24 +442,43 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+@@ -441,24 +448,43 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
              *pdr->far_id = nla_get_u32(hdr);
              break;
          case GTP5G_PDR_QER_ID:
@@ -293,7 +428,7 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
      if (!pdr)
          return -EINVAL;
  
-@@ -486,23 +506,8 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+@@ -486,23 +512,8 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
      if (err)
          return err;
  
@@ -318,7 +453,7 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
  
      if (unix_sock_client_update(pdr, far) < 0)
          return -EINVAL;
-@@ -511,8 +516,14 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
+@@ -511,8 +522,14 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
      pdr_update_hlist_table(pdr, gtp);
  
      return 0;
@@ -334,6 +469,25 @@ index 5440a9221b50f0416092add606ed92b105b0e318..8984a838bc6a69b4ee62125b5e3dc8fa
  static int parse_pdi(struct pdr *pdr, struct nlattr *a)
  {
      struct nlattr *attrs[GTP5G_PDI_ATTR_MAX + 1];
+@@ -1013,6 +1030,7 @@ static int gtp5g_genl_fill_pdi(struct sk_buff *skb, struct pdi *pdi)
+ static int gtp5g_genl_fill_pdr(struct sk_buff *skb, u32 snd_portid, u32 snd_seq,
+         u32 type, struct pdr *pdr)
+ {
++    const struct pdr_urr_ids *urr_ids = rcu_dereference(pdr->urr_ids);
+     void *genlh;
+     int i;
+ 
+@@ -1046,8 +1064,8 @@ static int gtp5g_genl_fill_pdr(struct sk_buff *skb, u32 snd_portid, u32 snd_seq,
+             goto genlmsg_fail;
+     }
+ 
+-    for (i = 0; i < pdr->urr_num; i++) {
+-        if (nla_put_u32(skb, GTP5G_PDR_URR_ID, pdr->urr_ids[i]))
++    for (i = 0; urr_ids && i < urr_ids->count; i++) {
++        if (nla_put_u32(skb, GTP5G_PDR_URR_ID, urr_ids->ids[i]))
+             goto genlmsg_fail;
+     }
+ 
 diff --git a/src/genl/genl_qer.c b/src/genl/genl_qer.c
 index 68c37dbb667a8f8c54e3a8d0a111008587edc079..7846114759f8b05db68577f9080466fc444447c3 100644
 --- a/src/genl/genl_qer.c
@@ -502,8 +656,517 @@ index 68c37dbb667a8f8c54e3a8d0a111008587edc079..7846114759f8b05db68577f9080466fc
      return 0;
  }
  
+diff --git a/src/genl/genl_report.c b/src/genl/genl_report.c
+index 5fb6ba6204968e9d4826e988c824e27c7e397b16..0f05da39a8b6d30c767b0e98da30ebe037b5bcb5 100644
+--- a/src/genl/genl_report.c
++++ b/src/genl/genl_report.c
+@@ -115,7 +115,7 @@ int gtp5g_genl_get_usage_report(struct sk_buff *skb, struct genl_info *info)
+     u32 urr_id;
+     struct sk_buff *skb_ack = NULL;
+     int err = 0;
+-    struct usage_report *report = NULL;
++    struct usage_report report;
+     struct VolumeMeasurement *urr_counter = NULL;
+ 
+     if (!info->attrs[GTP5G_LINK])
+@@ -159,21 +159,15 @@ int gtp5g_genl_get_usage_report(struct sk_buff *skb, struct genl_info *info)
+         goto fail;
+     }
+ 
+-    urr_counter = get_and_switch_period_vol_counter(urr);
+-    report = kzalloc(sizeof(struct usage_report), GFP_KERNEL);
+-    if (!report) {
+-        err = -ENOMEM;
+-        goto fail;
+-    }
+-    convert_urr_to_report(urr, urr_counter, report);
++    if (urr->method != URR_METHOD_DURAT)
++        urr_counter = get_and_switch_period_vol_counter(urr);
++    convert_urr_to_report(urr, urr_counter, &report);
+ 
+     err = gtp5g_genl_fill_usage_report(skb_ack,
+             NETLINK_CB(skb).portid,
+             info->snd_seq,
+             info->nlhdr->nlmsg_type,
+-            report);
+-
+-    kfree(report);
++            &report, urr, false);
+ 
+ fail:
+     if (err) {
+@@ -190,114 +184,114 @@ fail:
+ 
+ int gtp5g_genl_get_multi_usage_reports(struct sk_buff *skb, struct genl_info *info)
+ {
++    struct report_entry {
++        struct seid_urr key;
++        struct urr *urr;
++        struct nlattr *duration;
++    } *entries;
+     struct gtp5g_dev *gtp;
+-    struct urr *urr = NULL;
+-    int ifindex;
+-    int netnsfd;
+-    u32 urr_num, report_num = 0, i = 0;
+     struct sk_buff *skb_ack = NULL;
+-    int err = 0;
+-    struct nlattr *hdr = nlmsg_attrdata(info->nlhdr, 0);
+-    int remaining = nlmsg_attrlen(info->nlhdr, 0);
+-    struct seid_urr **seid_urrs;
+-    struct usage_report **reports = NULL;
+-    struct VolumeMeasurement *urr_counter = NULL;
+-
+-    if (!info->attrs[GTP5G_LINK])
++    struct nlattr *hdr;
++    void *genlh;
++    u32 urr_num, i = 0;
++    const unsigned int max_report_size = nla_total_size(
++        2 * nla_total_size(sizeof(u32)) +
++        3 * nla_total_size_64bit(sizeof(u64)) +
++        nla_total_size(6 * nla_total_size_64bit(sizeof(u64))));
++    int ifindex, netnsfd, remaining, attr_len, err;
++
++    if (!info->attrs[GTP5G_LINK] || !info->attrs[GTP5G_URR_NUM])
+         return -EINVAL;
+     ifindex = nla_get_u32(info->attrs[GTP5G_LINK]);
+-
+-    if (info->attrs[GTP5G_NET_NS_FD])
+-        netnsfd = nla_get_u32(info->attrs[GTP5G_NET_NS_FD]);
+-    else
+-        netnsfd = -1;
+-
+-    if (!info->attrs[GTP5G_URR_NUM])
+-        return -EINVAL;
++    netnsfd = info->attrs[GTP5G_NET_NS_FD] ?
++        nla_get_u32(info->attrs[GTP5G_NET_NS_FD]) : -1;
+     urr_num = nla_get_u32(info->attrs[GTP5G_URR_NUM]);
++    attr_len = nlmsg_attrlen(info->nlhdr, GENL_HDRLEN);
++    if (urr_num > attr_len / NLA_HDRLEN)
++        return -EINVAL;
++    if (urr_num > (INT_MAX - NLMSG_HDRLEN - GENL_HDRLEN) / max_report_size)
++        return -EMSGSIZE;
+ 
+-    rcu_read_lock();
++    entries = kcalloc(urr_num, sizeof(*entries), GFP_KERNEL);
++    if (!entries)
++        return -ENOMEM;
+ 
+-    seid_urrs = kzalloc(sizeof(struct seid_urr *) * urr_num , GFP_KERNEL);
+-    hdr = nla_next(hdr, &remaining);
+-    while (nla_ok(hdr,remaining)) {
+-        switch (nla_type(hdr)) {
+-        case GTP5G_URR_MULTI_SEID_URRID:
+-            seid_urrs[i] = kzalloc(sizeof(struct seid_urr), GFP_KERNEL);
+-            err = parse_seid_urr(seid_urrs[i++], hdr);
+-            if (err) {
+-                goto fail;
+-            }
+-            break;
++    nla_for_each_attr(hdr, nlmsg_attrdata(info->nlhdr, GENL_HDRLEN), attr_len, remaining) {
++        if (nla_type(hdr) != GTP5G_URR_MULTI_SEID_URRID)
++            continue;
++        if (i == urr_num) {
++            err = -EINVAL;
++            goto free_entries;
+         }
+-        hdr = nla_next(hdr, &remaining);
++        err = parse_seid_urr(&entries[i].key, hdr);
++        if (err)
++            goto free_entries;
++        i++;
+     }
+-
+-    gtp = gtp5g_find_dev(sock_net(skb->sk), ifindex, netnsfd);
+-    if (!gtp) {
+-        err = -ENODEV;
+-        goto fail;
++    if (i != urr_num) {
++        err = -EINVAL;
++        goto free_entries;
+     }
+ 
+-    reports = kzalloc(sizeof(struct usage_report *) * urr_num , GFP_KERNEL);
+-    if (!reports) {
+-        err =  -ENOMEM;
+-        goto fail;
++    skb_ack = genlmsg_new(urr_num * max_report_size, GFP_KERNEL);
++    if (!skb_ack) {
++        err = -ENOMEM;
++        goto free_entries;
+     }
+-
+-    for (i = 0; i < urr_num; i++) {
+-        urr = find_urr_by_id(gtp, seid_urrs[i]->seid, seid_urrs[i]->urrid);
+-        if (!urr) {
+-            err =  -ENOENT;
+-            goto fail;
+-        }
+-
+-        urr_counter = get_and_switch_period_vol_counter(urr);
+-        reports[i] = kzalloc(sizeof(struct usage_report), GFP_KERNEL);
+-        if (!reports[i]) {
+-            err =  -ENOMEM;
+-            goto fail;
+-        }
+-        convert_urr_to_report(urr, urr_counter, reports[report_num++]);
++    genlh = genlmsg_put(skb_ack, NETLINK_CB(skb).portid, info->snd_seq,
++                      &gtp5g_genl_family, 0, info->nlhdr->nlmsg_type);
++    if (!genlh) {
++        err = -EMSGSIZE;
++        goto free_skb;
+     }
+ 
+-    skb_ack = genlmsg_new(NLMSG_GOODSIZE, GFP_ATOMIC);
+-    if (!skb_ack) {
+-        err =  -ENOMEM;
+-        goto fail;
++    rcu_read_lock();
++    gtp = gtp5g_find_dev(sock_net(skb->sk), ifindex, netnsfd);
++    if (!gtp) {
++        err = -ENODEV;
++        goto unlock;
+     }
+ 
+-    err = gtp5g_genl_fill_multi_usage_reports(skb_ack,
+-            NETLINK_CB(skb).portid,
+-            info->snd_seq,
+-            info->nlhdr->nlmsg_type,
+-            reports, report_num);
+-
+-fail:
+-    if (reports) {
+-        for (i = 0; i < report_num; i++) {
+-            if (reports[i])
+-                kfree(reports[i]);
++    for (i = 0; i < urr_num; i++) {
++        entries[i].urr = find_urr_by_id(gtp, entries[i].key.seid,
++                                        entries[i].key.urrid);
++        if (!entries[i].urr) {
++            err = -ENOENT;
++            goto unlock;
+         }
+-        kfree(reports);
+     }
+-    if (seid_urrs) {
+-        for (i = 0; i < urr_num; i++) {
+-            if (seid_urrs[i])
+-                kfree(seid_urrs[i]);
+-        }
+-        kfree(seid_urrs);
++    for (i = 0; i < urr_num; i++) {
++        struct urr *urr = entries[i].urr;
++        struct usage_report report;
++        struct VolumeMeasurement *counter = NULL;
++        bool duration = urr->method == URR_METHOD_DURAT;
++
++        if (!duration)
++            counter = get_and_switch_period_vol_counter(urr);
++        convert_urr_to_report(urr, counter, &report);
++        err = gtp5g_genl_fill_ur(skb_ack, &report,
++                                 duration ? &entries[i].duration : NULL);
++        if (err)
++            goto unlock;
+     }
+-
+-    if (err) {
+-        if (skb_ack)
+-            kfree_skb(skb_ack);
+-        rcu_read_unlock();
+-        return err;
++    for (i = 0; i < urr_num; i++) {
++        if (entries[i].duration)
++            *(u32 *)nla_data(entries[i].duration) =
++                urr_duration_cut(entries[i].urr, false);
+     }
+ 
+     rcu_read_unlock();
++    genlmsg_end(skb_ack, genlh);
++    kfree(entries);
+     return genlmsg_unicast(genl_info_net(info), skb_ack, info->snd_portid);
++
++unlock:
++    rcu_read_unlock();
++free_skb:
++    kfree_skb(skb_ack);
++free_entries:
++    kfree(entries);
++    return err;
+ }
+ 
+ static int gtp5g_genl_fill_volume_measurement(struct sk_buff *skb, struct VolumeMeasurement vol)
+@@ -328,7 +322,8 @@ static int gtp5g_genl_fill_volume_measurement(struct sk_buff *skb, struct Volume
+     return 0;
+ }
+ 
+-int gtp5g_genl_fill_ur(struct sk_buff *skb, struct usage_report *report)
++int gtp5g_genl_fill_ur(struct sk_buff *skb, struct usage_report *report,
++                      struct nlattr **duration)
+ {
+     struct nlattr *nest_usage_report;
+ 
+@@ -342,8 +337,13 @@ int gtp5g_genl_fill_ur(struct sk_buff *skb, struct usage_report *report)
+         return -EMSGSIZE;
+     if (nla_put_u64_64bit(skb, GTP5G_UR_END_TIME, report->end_time, 0))
+         return -EMSGSIZE;
+-    if (gtp5g_genl_fill_volume_measurement(skb, report->volmeasurement))
++    if (duration) {
++        *duration = nla_reserve(skb, GTP5G_UR_DURATION_MEASUREMENT, sizeof(u32));
++        if (!*duration)
++            return -EMSGSIZE;
++    } else if (gtp5g_genl_fill_volume_measurement(skb, report->volmeasurement)) {
+         return -EMSGSIZE;
++    }
+     if (nla_put_u64_64bit(skb, GTP5G_UR_SEID, report->seid, 0))
+         return -EMSGSIZE;
+ 
+@@ -359,21 +359,19 @@ int gtp5g_genl_fill_ur(struct sk_buff *skb, struct usage_report *report)
+ 
+ static int parse_seid_urr(struct seid_urr *seid_urr, struct nlattr *a)
+ {
++    static const struct nla_policy policy[GTP5G_URR_ATTR_MAX + 1] = {
++        [GTP5G_URR_ID] = { .type = NLA_U32 },
++        [GTP5G_URR_SEID] = { .type = NLA_U64 },
++    };
+     struct nlattr *attrs[GTP5G_URR_ATTR_MAX + 1];
+     int err;
+ 
+-    if (!seid_urr) {
+-        return -ENOMEM;
+-    }
+-
+-    err = nla_parse_nested(attrs, GTP5G_URR_ATTR_MAX, a, NULL, NULL);
+-    if (err){
++    err = nla_parse_nested(attrs, GTP5G_URR_ATTR_MAX, a, policy, NULL);
++    if (err)
+         return err;
+-    }
+-
+-    if (attrs[GTP5G_URR_ID]) {
+-        seid_urr->urrid = nla_get_u32(attrs[GTP5G_URR_ID]);
+-    }
++    if (!attrs[GTP5G_URR_ID])
++        return -EINVAL;
++    seid_urr->urrid = nla_get_u32(attrs[GTP5G_URR_ID]);
+ 
+     if (attrs[GTP5G_URR_SEID]) {
+         seid_urr->seid = nla_get_u64(attrs[GTP5G_URR_SEID]);
+@@ -383,46 +381,27 @@ static int parse_seid_urr(struct seid_urr *seid_urr, struct nlattr *a)
+ }
+ 
+ int gtp5g_genl_fill_usage_report(struct sk_buff *skb, u32 snd_portid, u32 snd_seq,
+-    u32 type, struct usage_report *report)
++    u32 type, struct usage_report *report, struct urr *urr, bool final)
+ {
++    struct nlattr *duration = NULL;
++    bool measure_duration = urr->method == URR_METHOD_DURAT;
+     void *genlh;
+-    genlh = genlmsg_put(skb, snd_portid, snd_seq,
+-            &gtp5g_genl_family, 0, type);
+-    if (!genlh)
+-        goto genlmsg_fail;
+-
+-    gtp5g_genl_fill_ur(skb, report);
+-
+-    genlmsg_end(skb, genlh);
+-
+-    return 0;
+ 
+-genlmsg_fail:
+-    genlmsg_cancel(skb, genlh);
+-    return -EMSGSIZE;
+-}
+-
+-int gtp5g_genl_fill_multi_usage_reports(struct sk_buff *skb, u32 snd_portid, u32 snd_seq,
+-    u32 type, struct usage_report **reports, u32 report_num)
+-{
+-    int i;
+-    void *genlh;
+     genlh = genlmsg_put(skb, snd_portid, snd_seq,
+             &gtp5g_genl_family, 0, type);
+     if (!genlh)
+-        goto genlmsg_fail;
++        return -EMSGSIZE;
+ 
+-    for (i = 0; i < report_num; i++) {
+-        gtp5g_genl_fill_ur(skb, reports[i]);
++    if (gtp5g_genl_fill_ur(skb, report, measure_duration ? &duration : NULL)) {
++        genlmsg_cancel(skb, genlh);
++        return -EMSGSIZE;
+     }
++    if (measure_duration)
++        *(u32 *)nla_data(duration) = urr_duration_cut(urr, final);
+ 
+     genlmsg_end(skb, genlh);
+ 
+     return 0;
+-
+-genlmsg_fail:
+-    genlmsg_cancel(skb, genlh);
+-    return -EMSGSIZE;
+ }
+ 
+ void convert_urr_to_report(struct urr *urr, struct VolumeMeasurement *urr_counter, struct usage_report *report)
+diff --git a/src/genl/genl_urr.c b/src/genl/genl_urr.c
+index 1ca39d8de346ace27ca8347ce67f15113ba77c5d..a6348dbfff8797c49ded542daac8aaae2249b74c 100644
+--- a/src/genl/genl_urr.c
++++ b/src/genl/genl_urr.c
+@@ -69,10 +69,6 @@ int gtp5g_genl_add_urr(struct sk_buff *skb, struct genl_info *info)
+             goto end;
+         }
+         err = urr_fill(urr, gtp, info);
+-        if (err) {
+-            urr_context_delete(urr);
+-            goto end;
+-        }
+ 
+         goto end;
+     }
+@@ -95,12 +91,13 @@ int gtp5g_genl_add_urr(struct sk_buff *skb, struct genl_info *info)
+ 
+     u64_stats_init(&urr->period_vol_counter_sync);
+     spin_lock_init(&urr->vol_th_lock);
++    spin_lock_init(&urr->duration.lock);
+     urr->dev = gtp->dev;
+     urr->start_time = ktime_get_real();
+ 
+     err = urr_fill(urr, gtp, info);
+     if (err) {
+-        urr_context_delete(urr);
++        kfree(urr);
+         goto end;
+     }
+ 
+@@ -122,7 +119,7 @@ int gtp5g_genl_del_urr(struct sk_buff *skb, struct genl_info *info)
+     u32 urr_id;
+     struct sk_buff *skb_ack = NULL;
+     int err = 0;
+-    struct usage_report *report = NULL;
++    struct usage_report report;
+     struct VolumeMeasurement *urr_counter = NULL;
+     if (!info->attrs[GTP5G_LINK])
+         return -EINVAL;
+@@ -133,6 +130,7 @@ int gtp5g_genl_del_urr(struct sk_buff *skb, struct genl_info *info)
+     else
+         netnsfd = -1;
+ 
++    rtnl_lock();
+     rcu_read_lock();
+ 
+     gtp = gtp5g_find_dev(sock_net(skb->sk), ifindex, netnsfd);
+@@ -165,27 +163,21 @@ int gtp5g_genl_del_urr(struct sk_buff *skb, struct genl_info *info)
+         goto fail;
+     }
+ 
+-    report = kzalloc(sizeof(struct usage_report), GFP_KERNEL);
+-    if (!report) {
+-        err = -ENOMEM;
+-        goto fail;
++    if (urr->method != URR_METHOD_DURAT) {
++        if (urr->period == 0 && (urr->trigger & URR_RPT_TRIGGER_VOLTH))
++            urr_counter = &urr->vol_th;
++        else
++            urr_counter = get_period_vol_counter(urr, urr->use_vol2);
+     }
+-
+-    if (urr->period == 0 && (urr->trigger & URR_RPT_TRIGGER_VOLTH))
+-        urr_counter = &urr->vol_th;
+-    else
+-        urr_counter = get_period_vol_counter(urr, urr->use_vol2);
+-    convert_urr_to_report(urr, urr_counter, report);
++    convert_urr_to_report(urr, urr_counter, &report);
+ 
+     err = gtp5g_genl_fill_usage_report(skb_ack,
+             NETLINK_CB(skb).portid,
+             info->snd_seq,
+             info->nlhdr->nlmsg_type,
+-            report);
++            &report, urr, true);
+     if (err && urr_counter == &urr->vol_th)
+-        restore_urr_threshold_counter(urr, &report->volmeasurement);
+-
+-    kfree(report);
++        restore_urr_threshold_counter(urr, &report.volmeasurement);
+ 
+ fail:
+     if (err) {
+@@ -193,11 +185,13 @@ fail:
+             kfree_skb(skb_ack);
+         }
+         rcu_read_unlock();
++        rtnl_unlock();
+         return err;
+     }
+ 
+     urr_context_delete(urr);
+     rcu_read_unlock();
++    rtnl_unlock();
+     return genlmsg_unicast(genl_info_net(info), skb_ack, info->snd_portid);
+ }
+ 
+@@ -327,6 +321,31 @@ out:
+ 
+ static int urr_fill(struct urr *urr, struct gtp5g_dev *gtp, struct genl_info *info)
+ {
++    u8 method = urr->method;
++    u8 duration_info = urr->info;
++    u32 trigger = urr->trigger;
++    u32 period = urr->period;
++
++    if (info->attrs[GTP5G_URR_MEASUREMENT_METHOD])
++        method = nla_get_u8(info->attrs[GTP5G_URR_MEASUREMENT_METHOD]);
++    if (info->attrs[GTP5G_URR_MEASUREMENT_INFO])
++        duration_info = nla_get_u8(info->attrs[GTP5G_URR_MEASUREMENT_INFO]);
++    if (info->attrs[GTP5G_URR_REPORTING_TRIGGER])
++        trigger = nla_get_u32(info->attrs[GTP5G_URR_REPORTING_TRIGGER]);
++    if (info->attrs[GTP5G_URR_MEASUREMENT_PERIOD])
++        period = nla_get_u32(info->attrs[GTP5G_URR_MEASUREMENT_PERIOD]);
++
++    if (urr->method && method != urr->method &&
++        ((urr->method | method) & URR_METHOD_DURAT))
++        return -EOPNOTSUPP;
++    if ((method & URR_METHOD_DURAT) &&
++        (method != URR_METHOD_DURAT || (duration_info & ~URR_INFO_ISTM) ||
++         trigger || period || info->attrs[GTP5G_URR_VOLUME_THRESHOLD] ||
++         info->attrs[GTP5G_URR_VOLUME_QUOTA]))
++        return -EOPNOTSUPP;
++
++    urr_duration_configure(urr, method, duration_info);
++
+     urr->id = nla_get_u32(info->attrs[GTP5G_URR_ID]);
+ 
+     if (info->attrs[GTP5G_URR_SEID]) {
+@@ -336,12 +355,10 @@ static int urr_fill(struct urr *urr, struct gtp5g_dev *gtp, struct genl_info *in
+         urr->seid = 0;
+     }
+ 
+-    if (info->attrs[GTP5G_URR_MEASUREMENT_METHOD]) {
+-        urr->method = nla_get_u8(info->attrs[GTP5G_URR_MEASUREMENT_METHOD]);
+-    }
++    urr->method = method;
+ 
+     if (info->attrs[GTP5G_URR_REPORTING_TRIGGER]) {
+-        urr->trigger = nla_get_u32(info->attrs[GTP5G_URR_REPORTING_TRIGGER]);
++        urr->trigger = trigger;
+         if (urr->trigger & URR_RPT_TRIGGER_START) {
+             // Clean vol to make sure the vol are counted after the start of service data flow
+             // TODO: Should send the previous stroed vol to CP first
+@@ -357,11 +374,11 @@ static int urr_fill(struct urr *urr, struct gtp5g_dev *gtp, struct genl_info *in
+     }
+ 
+     if (info->attrs[GTP5G_URR_MEASUREMENT_PERIOD]) {
+-        urr->period = nla_get_u32(info->attrs[GTP5G_URR_MEASUREMENT_PERIOD]);
++        urr->period = period;
+     }
+ 
+     if (info->attrs[GTP5G_URR_MEASUREMENT_INFO]) {
+-        urr->info = nla_get_u8(info->attrs[GTP5G_URR_MEASUREMENT_INFO]);
++        urr->info = duration_info;
+     }
+ 
+     if (info->attrs[GTP5G_URR_VOLUME_THRESHOLD]) {
 diff --git a/src/gtpu/encap.c b/src/gtpu/encap.c
-index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a983249ed3 100644
+index 76c06598fb9fa7a572d7c96328285bbbc020dec7..e26fa1467a08950b1fa4a6c006ae9c03606de075 100644
 --- a/src/gtpu/encap.c
 +++ b/src/gtpu/encap.c
 @@ -50,6 +50,7 @@ static int unix_sock_send(struct pdr *, struct far *, void *, u32, u32);
@@ -514,7 +1177,59 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
  
  /* When gtp5g newlink, establish the udp tunnel used in N3 interface */
  struct sock *gtp5g_encap_enable(int fd, int type, struct gtp5g_dev *gtp){
-@@ -882,6 +883,40 @@ out:
+@@ -367,6 +368,9 @@ static int gtp1u_udp_encap_recv(struct gtp5g_dev *gtp, struct sk_buff *skb)
+         goto end;
+     }
+ 
++    if (gtp_type == GTPV1_MSG_TYPE_TPDU)
++        urr_duration_packet(gtp, pdr);
++
+     rt = gtp5g_rx(pdr, skb, hdrlen, gtp->role, &txVol);
+ 
+ end:
+@@ -469,7 +473,7 @@ static int netlink_send(struct pdr *pdr, struct far *far, struct sk_buff *skb_in
+         nest_msg_type = nla_nest_start(skb, GTP5G_REPORT);
+ 
+         for (i = 0; i < report_num; i++) {
+-            gtp5g_genl_fill_ur(skb, &reports[i]);
++            gtp5g_genl_fill_ur(skb, &reports[i], NULL);
+         }
+         
+         nla_nest_end(skb, nest_msg_type);
+@@ -687,6 +691,7 @@ static inline void update_period_vol_counter(struct urr *urr, u64 vol, bool upli
+ 
+ int update_urr_counter_and_send_report(struct pdr *pdr, struct far *far, u64 vol, u64 vol_mbqe) {
+     struct gtp5g_dev *gtp = netdev_priv(pdr->dev);
++    const struct pdr_urr_ids *urr_ids = rcu_dereference(pdr->urr_ids);
+     int i;
+     int ret = 1;
+     u64 volume;
+@@ -712,19 +717,19 @@ int update_urr_counter_and_send_report(struct pdr *pdr, struct far *far, u64 vol
+ 
+     // vol_mbqe(volume of measurement before QoS enforcement) is zero(payload is zero), 
+     // no need to add volume and packet count
+-    if (vol_mbqe == 0) {
++    if (vol_mbqe == 0 || !urr_ids) {
+         return ret;
+     }
+ 
+-    urrs = kzalloc(sizeof(struct urr *) * pdr->urr_num , GFP_ATOMIC);
+-    triggers = kzalloc(sizeof(u32) * pdr->urr_num , GFP_ATOMIC);
++    urrs = kcalloc(urr_ids->count, sizeof(*urrs), GFP_ATOMIC);
++    triggers = kcalloc(urr_ids->count, sizeof(*triggers), GFP_ATOMIC);
+     if (!urrs || !triggers) {
+         ret = -1;
+         goto err1;
+     }
+ 
+-    for (i = 0; i < pdr->urr_num; i++) {
+-        urr = find_urr_by_id(gtp, pdr->seid,  pdr->urr_ids[i]);
++    for (i = 0; i < urr_ids->count; i++) {
++        urr = find_urr_by_id(gtp, pdr->seid, urr_ids->ids[i]);
+         if (!urr)
+            continue;
+ 
+@@ -882,6 +887,40 @@ out:
      return rt;
  }
  
@@ -555,7 +1270,7 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
  static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
      unsigned int hdrlen, struct pdr *pdr, struct far *far, u64 *txVol)
  {
-@@ -895,9 +930,7 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+@@ -895,9 +934,7 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
      int ret;
      u64 volume, volume_mbqe = 0;
  
@@ -566,7 +1281,7 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
      
      if (!pdr) {
          GTP5G_ERR(dev, "PDR is NULL\n");
-@@ -907,22 +940,8 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+@@ -907,22 +944,8 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
      if (gtp1->type == GTPV1_MSG_TYPE_TPDU)
          volume_mbqe = ip4_rm_header(skb, hdrlen);
  
@@ -591,7 +1306,25 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
  
      if (fwd_param) {
          if ((fwd_policy = fwd_param->fwd_policy))
-@@ -1082,9 +1101,7 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
+@@ -955,7 +978,7 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+             skb->ip_summed = CHECKSUM_NONE;
+             skb->csum_valid = 0;
+ 
+-            if (pdr->urr_num != 0) {
++            if (rcu_access_pointer(pdr->urr_ids)) {
+                 ret = update_urr_counter_and_send_report(pdr, far, volume, volume_mbqe);
+                 if (ret < 0) {
+                     if (ret == DONT_SEND_UL_PACKET) {
+@@ -1023,7 +1046,7 @@ static int gtp5g_fwd_skb_encap(struct sk_buff *skb, struct net_device *dev,
+     pdr->ul_byte_cnt += skb->len; /* length without GTP header */
+     GTP5G_INF(NULL, "PDR (%u) UL_PKT_CNT (%llu) UL_BYTE_CNT (%llu)", pdr->id, pdr->ul_pkt_cnt, pdr->ul_byte_cnt);    
+  
+-    if (pdr->urr_num != 0) {
++    if (rcu_access_pointer(pdr->urr_ids)) {
+         if (update_urr_counter_and_send_report(pdr, far, volume, volume_mbqe) < 0)
+             GTP5G_ERR(pdr->dev, "Fail to send Usage Report");
+     }
+@@ -1082,9 +1105,7 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
      struct forwarding_parameter *fwd_param;
      u8 pdu_type = PDU_SESSION_INFO_TYPE0;
  
@@ -602,7 +1335,7 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
      
      if (!far) {
          GTP5G_ERR(dev, "Unknown RAN address\n");
-@@ -1128,22 +1145,8 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
+@@ -1128,26 +1149,12 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
  
      volume_mbqe = ip4_rm_header(skb, 0);
  
@@ -627,7 +1360,12 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
  
      gtp5g_push_header(skb, pktinfo);
  
-@@ -1190,7 +1193,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
+-    if (pdr->urr_num != 0) {
++    if (rcu_access_pointer(pdr->urr_ids)) {
+         if (update_urr_counter_and_send_report(pdr, far, volume, volume_mbqe) < 0)
+             GTP5G_ERR(pdr->dev, "Fail to send Usage Report");
+     }
+@@ -1190,7 +1197,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
      struct far *far;
      //struct gtp5g_qer *qer;
      struct iphdr *iph;
@@ -635,7 +1373,16 @@ index 76c06598fb9fa7a572d7c96328285bbbc020dec7..47e7531fb474734e6e66176b895170a9
      u32 mark;
  
      /* Read the IP destination address and resolve the PDR.
-@@ -1226,7 +1228,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
+@@ -1218,6 +1224,8 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
+         return -ENOENT;
+     }
+ 
++    urr_duration_packet(gtp, pdr);
++
+     /* TODO: QoS rule have to apply before apply FAR 
+      * */
+     //qer = rcu_dereference(pdr->qer);
+@@ -1226,7 +1234,6 @@ int gtp5g_handle_skb_ipv4(struct sk_buff *skb, struct net_device *dev,
      //            __func__, __LINE__, qer->id, qer->qfi);
      //}
  
@@ -657,7 +1404,7 @@ index 14b398572925497674aed6e99a8a3a318b131f28..64c921fda7df4af31405d99a4923d5cd
          GTP5G_ERR(NULL, "traffic policer memory allocation error\n");
          return NULL;
 diff --git a/src/pfcp/pdr.c b/src/pfcp/pdr.c
-index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..b7dde1f98678aeb9cbd17abdfa71e487b851e33f 100644
+index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..d3b61b8ed074d0732001e20e31d6eb2fcb56279c 100644
 --- a/src/pfcp/pdr.c
 +++ b/src/pfcp/pdr.c
 @@ -6,6 +6,7 @@
@@ -668,7 +1415,25 @@ index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..b7dde1f98678aeb9cbd17abdfa71e487
  #include "far.h"
  #include "gtp.h"
  #include "genl_pdr.h"
-@@ -93,12 +94,19 @@ static void pdr_context_free(struct rcu_head *head)
+@@ -58,9 +59,6 @@ static void pdr_context_free(struct rcu_head *head)
+             kfree(pdr->far_id);
+         if (pdr->qer_ids)
+             kfree(pdr->qer_ids);
+-        if (pdr->urr_ids)
+-            kfree(pdr->urr_ids);
+-        
+         /* Clean up framed route nodes (use_rcu=false since we're in RCU callback) */
+         framed_route_cleanup_pdi(pdi, false);
+ 
+@@ -86,6 +84,7 @@ static void pdr_context_free(struct rcu_head *head)
+         }
+         kfree(pdi);
+     }
++    kfree(rcu_access_pointer(pdr->urr_ids));
+ 
+     unix_sock_client_delete(pdr);
+     kfree(pdr);
+@@ -93,12 +92,20 @@ static void pdr_context_free(struct rcu_head *head)
  
  void pdr_context_delete(struct pdr *pdr)
  {
@@ -681,6 +1446,7 @@ index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..b7dde1f98678aeb9cbd17abdfa71e487
  
 +    gtp = netdev_priv(pdr->dev);
 +    del_related_qer_hash(gtp, pdr);
++    del_related_urr_hash(gtp, pdr);
 +
 +    RCU_INIT_POINTER(pdr->qer_session_ambr, NULL);
 +    RCU_INIT_POINTER(pdr->qer_flow, NULL);
@@ -688,7 +1454,16 @@ index e56c3d40e596a9c8f3ee38ccae1bc9c37fe44193..b7dde1f98678aeb9cbd17abdfa71e487
      if (!hlist_unhashed(&pdr->hlist_id))
          hlist_del_rcu(&pdr->hlist_id);
  
-@@ -196,6 +204,80 @@ struct pdr *find_pdr_by_id(struct gtp5g_dev *gtp, u64 seid, u16 pdr_id)
+@@ -174,7 +181,7 @@ int unix_sock_client_update(struct pdr *pdr, struct far *far)
+ 
+     unix_sock_client_delete(pdr);
+ 
+-    if ((far && (far->action & FAR_ACTION_BUFF)) || pdr->urr_num > 0)
++    if ((far && (far->action & FAR_ACTION_BUFF)) || rcu_access_pointer(pdr->urr_ids))
+         return unix_sock_client_new(pdr);
+ 
+     return 0;
+@@ -196,6 +203,80 @@ struct pdr *find_pdr_by_id(struct gtp5g_dev *gtp, u64 seid, u16 pdr_id)
      return NULL;
  }
  
@@ -951,3 +1726,251 @@ index 0c7b711d26a3ad6ea57209ac1a592e0b66cf24d5..326b94b8078ceab305ee88aefd2ea518
      }
  }
 \ No newline at end of file
+diff --git a/src/pfcp/urr.c b/src/pfcp/urr.c
+index 1958b410eb7f9d62cf5a22bfb4e47029a258454a..eaf18a4317a0942637366c7a1401f159afe80e27 100644
+--- a/src/pfcp/urr.c
++++ b/src/pfcp/urr.c
+@@ -1,4 +1,6 @@
+ #include <linux/rculist.h>
++#include <linux/math64.h>
++#include <linux/timekeeping.h>
+ 
+ #include "common.h"
+ #include "dev.h"
+@@ -23,6 +25,66 @@ static void urr_context_free(struct rcu_head *head)
+     kfree(urr);
+ }
+ 
++void urr_duration_configure(struct urr *urr, u8 method, u8 info)
++{
++    struct urr_duration *duration = &urr->duration;
++
++    spin_lock_bh(&duration->lock);
++    if (method != URR_METHOD_DURAT) {
++        WRITE_ONCE(duration->state, URR_DURATION_DISABLED);
++    } else if (duration->state != URR_DURATION_RUNNING) {
++        if (info & URR_INFO_ISTM) {
++            duration->unreported_since_ns = ktime_get_ns();
++            WRITE_ONCE(duration->state, URR_DURATION_RUNNING);
++        } else {
++            WRITE_ONCE(duration->state, URR_DURATION_WAITING);
++        }
++    }
++    spin_unlock_bh(&duration->lock);
++}
++
++void urr_duration_packet(struct gtp5g_dev *gtp, struct pdr *pdr)
++{
++    const struct pdr_urr_ids *urr_ids = rcu_dereference(pdr->urr_ids);
++    u32 i;
++
++    for (i = 0; urr_ids && i < urr_ids->count; i++) {
++        struct urr *urr = find_urr_by_id(gtp, pdr->seid, urr_ids->ids[i]);
++        struct urr_duration *duration;
++
++        if (!urr)
++            continue;
++        duration = &urr->duration;
++        if (READ_ONCE(duration->state) != URR_DURATION_WAITING)
++            continue;
++
++        spin_lock_bh(&duration->lock);
++        if (duration->state == URR_DURATION_WAITING) {
++            duration->unreported_since_ns = ktime_get_ns();
++            WRITE_ONCE(duration->state, URR_DURATION_RUNNING);
++        }
++        spin_unlock_bh(&duration->lock);
++    }
++}
++
++u32 urr_duration_cut(struct urr *urr, bool final)
++{
++    struct urr_duration *duration = &urr->duration;
++    u32 seconds = 0;
++
++    spin_lock_bh(&duration->lock);
++    if (duration->state == URR_DURATION_RUNNING) {
++        u64 elapsed_ns = ktime_get_ns() - duration->unreported_since_ns;
++
++        seconds = min_t(u64, div_u64(elapsed_ns, NSEC_PER_SEC), U32_MAX);
++        duration->unreported_since_ns += (u64)seconds * NSEC_PER_SEC;
++    }
++    if (final)
++        WRITE_ONCE(duration->state, URR_DURATION_DISABLED);
++    spin_unlock_bh(&duration->lock);
++    return seconds;
++}
++
+ void urr_context_delete(struct urr *urr)
+ {
+     struct gtp5g_dev *gtp = netdev_priv(urr->dev);
+@@ -32,6 +94,8 @@ void urr_context_delete(struct urr *urr)
+     if (!urr)
+         return;
+ 
++    urr_duration_configure(urr, 0, 0);
++
+     if (!hlist_unhashed(&urr->hlist_id))
+         hlist_del_rcu(&urr->hlist_id);
+ 
+@@ -204,14 +268,17 @@ int urr_get_pdr_ids(u16 *ids, int n, struct urr *urr, struct gtp5g_dev *gtp)
+ 
+ void del_related_urr_hash(struct gtp5g_dev *gtp, struct pdr *pdr)
+ {
++    const struct pdr_urr_ids *urr_ids;
+     u32 i, j;
+     struct pdr_node *pdr_node = NULL ;
+     struct pdr_node *to_be_del = NULL ;
+     char seid_urr_id_hexstr[SEID_U32ID_HEX_STR_LEN] = {0};
+ 
+-    for (j = 0; j < pdr->urr_num; j++) {
++    rcu_read_lock();
++    urr_ids = rcu_dereference(pdr->urr_ids);
++    for (j = 0; urr_ids && j < urr_ids->count; j++) {
+         to_be_del = NULL;
+-        seid_urr_id_to_hex_str(pdr->seid, pdr->urr_ids[j], seid_urr_id_hexstr);
++        seid_urr_id_to_hex_str(pdr->seid, urr_ids->ids[j], seid_urr_id_hexstr);
+         i = str_hashfn(seid_urr_id_hexstr) % gtp->hash_size;
+         hlist_for_each_entry_rcu(pdr_node, &gtp->related_urr_hash[i], hlist) {
+             if (pdr_node->pdr != NULL &&
+@@ -221,27 +288,30 @@ void del_related_urr_hash(struct gtp5g_dev *gtp, struct pdr *pdr)
+                 break;
+             }
+         }
+-        if (to_be_del){
+-            hlist_del(&to_be_del->hlist);
+-            kfree(to_be_del);
++        if (to_be_del) {
++            hlist_del_rcu(&to_be_del->hlist);
++            kfree_rcu(to_be_del, rcu);
+         }
+     }
++    rcu_read_unlock();
+ }
+ 
+ int urr_set_pdr(struct pdr *pdr, struct gtp5g_dev *gtp)
+ {
++    const struct pdr_urr_ids *urr_ids;
+     char seid_urr_id_hexstr[SEID_U32ID_HEX_STR_LEN] = {0};
+     u32 i, j;
+     struct pdr_node *pdr_node = NULL;
+ 
+     if (!pdr)
+         return -1;
++    urr_ids = rcu_dereference(pdr->urr_ids);
+ 
+     // clean old pdr_node
+     del_related_urr_hash(gtp, pdr);
+ 
+-    for (j = 0; j < pdr->urr_num; j++) {
+-        seid_urr_id_to_hex_str(pdr->seid, pdr->urr_ids[j], seid_urr_id_hexstr);
++    for (j = 0; urr_ids && j < urr_ids->count; j++) {
++        seid_urr_id_to_hex_str(pdr->seid, urr_ids->ids[j], seid_urr_id_hexstr);
+         i = str_hashfn(seid_urr_id_hexstr) % gtp->hash_size;
+ 
+         pdr_node = kzalloc(sizeof(*pdr_node), GFP_ATOMIC);
+diff --git a/src/proc.c b/src/proc.c
+index b725aee4a56795dae52f5255af8768479ec36e96..302e0fb29e3b7ed12539573410f64e6cbc64b290 100644
+--- a/src/proc.c
++++ b/src/proc.c
+@@ -26,8 +26,7 @@ struct proc_gtp5g_pdr {
+     u32     *qer_ids;
+     u32     qer_num;
+ 
+-    u32     *urr_ids;
+-    u32     urr_num;
++    char    urr_ids[64];
+ 
+     u64     ul_drop_cnt;
+     u64     dl_drop_cnt;
+@@ -171,21 +170,12 @@ static void set_pdr_qer_ids(char *pdr_qer_ids, struct proc_gtp5g_pdr *proc_pdr)
+     }
+ }
+ 
+-static void set_pdr_urr_ids(char *pdr_urr_ids, struct proc_gtp5g_pdr *proc_pdr)
+-{
+-    int i = 0, len = 0;
+-    for (i = 0; i < proc_pdr->urr_num; i++) {
+-        len += sprintf(&pdr_urr_ids[len], "0x%x, ", proc_pdr->urr_ids[i]);
+-    }
+-}
+-
+ static int gtp5g_pdr_read(struct seq_file *s, void *v) 
+ {
+     char role_addr[35];
+     char pdi_ue_addr[35];
+     char pdu_gtpu_addr[35];
+     char pdr_qer_ids[64];
+-    char pdr_urr_ids[64];
+ 
+     if (!proc_pdr_id) {
+         seq_printf(s, "Given PDR ID does not exists\n");
+@@ -207,8 +197,7 @@ static int gtp5g_pdr_read(struct seq_file *s, void *v)
+     seq_printf(s, "\t FAR ID: %u\n", proc_pdr.far_id);
+     set_pdr_qer_ids(pdr_qer_ids, &proc_pdr);
+     seq_printf(s, "\t QER IDs: %s\n", pdr_qer_ids);
+-    set_pdr_urr_ids(pdr_urr_ids, &proc_pdr);
+-    seq_printf(s, "\t URR IDs: %s\n", pdr_urr_ids);
++    seq_printf(s, "\t URR IDs: %s\n", proc_pdr.urr_ids);
+     seq_printf(s, "\t UL Drop Count: %#llx\n", proc_pdr.ul_drop_cnt);
+     seq_printf(s, "\t DL Drop Count: %#llx\n", proc_pdr.dl_drop_cnt);
+     seq_printf(s, "\t UL Packet Count: %llu\n", proc_pdr.ul_pkt_cnt);
+@@ -352,6 +341,8 @@ static ssize_t proc_pdr_write(struct file *filp, const char __user *buffer,
+     unsigned long buf_len = min(sizeof(buf) - 1, len);
+     struct pdr *pdr;
+     struct gtp5g_dev *gtp;
++    const struct pdr_urr_ids *urr_ids;
++    unsigned int i, pos = 0;
+ 
+     if (copy_from_user(buf, buffer, buf_len)) {
+         GTP5G_ERR(NULL, "Failed to read buffer: %s\n", buf);
+@@ -364,6 +355,7 @@ static ssize_t proc_pdr_write(struct file *filp, const char __user *buffer,
+         goto err;
+     }
+ 
++    rcu_read_lock();
+     list_for_each_entry_rcu(gtp, &proc_gtp5g_dev, proc_list) {
+         if (strcmp(dev_name, netdev_name(gtp->dev)) == 0) {
+             found = 1;
+@@ -372,13 +364,13 @@ static ssize_t proc_pdr_write(struct file *filp, const char __user *buffer,
+     }
+     if (!found) {
+         GTP5G_ERR(NULL, "Given dev: %s not exists\n", dev_name);
+-        goto err;
++        goto unlock;
+     }
+ 
+     pdr = find_pdr_by_id(gtp, proc_seid, proc_pdr_id);
+     if (!pdr) {
+         GTP5G_ERR(NULL, "Given SEID : %llu PDR ID : %u not exists\n", proc_seid, proc_pdr_id);
+-        goto err;
++        goto unlock;
+     }
+ 
+     memset(&proc_pdr, 0, sizeof(proc_pdr));
+@@ -409,10 +401,10 @@ static ssize_t proc_pdr_write(struct file *filp, const char __user *buffer,
+         proc_pdr.qer_num = pdr->qer_num;
+     }
+ 
+-    if (pdr->urr_ids) {
+-        proc_pdr.urr_ids = pdr->urr_ids;
+-        proc_pdr.urr_num = pdr->urr_num;
+-    }
++    urr_ids = rcu_dereference(pdr->urr_ids);
++    for (i = 0; urr_ids && i < urr_ids->count && pos < sizeof(proc_pdr.urr_ids) - 1; i++)
++        pos += scnprintf(proc_pdr.urr_ids + pos, sizeof(proc_pdr.urr_ids) - pos,
++                         "0x%x, ", urr_ids->ids[i]);
+ 
+     proc_pdr.ul_drop_cnt = pdr->ul_drop_cnt;
+     proc_pdr.dl_drop_cnt = pdr->dl_drop_cnt;
+@@ -422,7 +414,10 @@ static ssize_t proc_pdr_write(struct file *filp, const char __user *buffer,
+     proc_pdr.ul_byte_cnt = pdr->ul_byte_cnt;
+     proc_pdr.dl_byte_cnt = pdr->dl_byte_cnt;
+ 
++    rcu_read_unlock();
+     return strnlen(buf, buf_len);
++unlock:
++    rcu_read_unlock();
+ err:
+     proc_pdr_id = 0;
+     return -1;

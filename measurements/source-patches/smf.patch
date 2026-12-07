@@ -551,10 +551,40 @@ index 7a1b899a9928957886a0c2c2c5817ff45f641b89..e458f0313a603ba0b8fadd0654779c85
  	testCases := []struct {
  		name             string
 diff --git a/internal/context/usage_monitoring.go b/internal/context/usage_monitoring.go
-index f23d2872d14f68957970feb158233466e95d3c9a..a3b288cab9b8bc6c3ec68d6d77e25bbd5fa73116 100644
+index f23d2872d14f68957970feb158233466e95d3c9a..3b71b9aaedeed4edc007e7a52babfd13ec3768d9 100644
 --- a/internal/context/usage_monitoring.go
 +++ b/internal/context/usage_monitoring.go
-@@ -98,8 +98,15 @@ func (c *SMContext) ApplyUsageMonitoring(decision *models.Pcf_SMPolCtrl_SmPolicy
+@@ -8,9 +8,10 @@ import (
+ // Usage monitoring control (UMC), TS 29.512 clause 4.2.6.5.3.
+ //
+ // The PCF provides the thresholds in the umDecs of an SM policy decision and refers to the
+-// session-level one from the refUmData of the session rule. The SMF installs, on every UPF that
+-// anchors the PDU session, one URR measuring the volume of the whole session (all PDRs of the
+-// session on that UPF) and reports its usage to the PCF when the threshold is reached.
++// session-level one from the refUmData of the session rule. With ULCL enabled, the first UPF
++// on each path meters its traffic. Paths that share that UPF share one volume counter.
++// Without ULCL, the session is metered at the anchors. Separate metering UPFs apply the
++// threshold independently.
+ //
+ // The monitoring URRs are kept apart from the URRs used for charging: they have their own URR IDs
+ // and no ChargingInfo, so the charging procedures ignore their usage reports.
+@@ -63,12 +64,9 @@ func (c *SMContext) MonitoringUmID(urrID uint32) (string, bool) {
+ 	return umID, ok
+ }
+ 
+-// ApplyUsageMonitoring records the usage monitoring data of an SM policy decision and installs
+-// the session-level monitoring URR referred to by the selected session rule on the anchor UPFs
+-// of every activated data path. It must be called after the session rules and PCC rules of the
+-// decision are applied, before the PFCP session is established or modified. Calling it again is
+-// harmless: URRs already attached to a PDR are not attached twice, and a changed threshold
+-// updates the URR.
++// ApplyUsageMonitoring records the usage monitoring data of an SM policy decision and binds
++// the selected session rule's monitoring URR to the live data paths. Call it after applying
++// the session and PCC rules and before establishing or modifying the PFCP session.
+ func (c *SMContext) ApplyUsageMonitoring(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) {
+ 	if decision == nil || !c.UmcSupported() {
+ 		return
+@@ -98,8 +96,15 @@ func (c *SMContext) ApplyUsageMonitoring(decision *models.Pcf_SMPolCtrl_SmPolicy
  		}
  		return
  	}
@@ -571,6 +601,115 @@ index f23d2872d14f68957970feb158233466e95d3c9a..a3b288cab9b8bc6c3ec68d6d77e25bbd
  		c.Log.Warnf("UMC: usage monitoring data [%s] has no total volume threshold", umID)
  		return
  	}
+@@ -118,37 +123,64 @@ func (c *SMContext) ApplyUsageMonitoring(decision *models.Pcf_SMPolCtrl_SmPolicy
+ 	}
+ 
+ 	for _, dataPath := range c.Tunnel.DataPathPool {
+-		if dataPath == nil || !dataPath.Activated {
++		c.bindUsageMonitoringToPath(dataPath, umID, urrID, threshold)
++	}
++}
++
++func (c *SMContext) bindUsageMonitoringToPath(path *DataPath, umID string, urrID uint32, threshold uint64) {
++	if path == nil || !path.Activated || path.FirstDPNode == nil {
++		return
++	}
++	if _, retiring := c.DataPathToBeRemoved[path.PathID]; retiring {
++		return
++	}
++
++	node := path.FirstDPNode
++	if !GetSelf().ULCLSupport {
++		for !node.IsAnchorUPF() {
++			node = node.Next()
++		}
++	}
++	upfID := node.UPF.UUID()
++	var urr *URR
++	for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
++		if tunnel == nil {
+ 			continue
+ 		}
+-		for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+-			if node.IsAnchorUPF() {
+-				c.installMonitoringUrr(node, umID, urrID, threshold)
++		for _, pdrs := range [...][]*PDR{{tunnel.PDR}, tunnel.AdditionalPDRs} {
++			for _, pdr := range pdrs {
++				if pdr == nil || pdr.Disabled || pdr.State == RULE_REMOVE {
++					continue
++				}
++				if urr == nil {
++					urr = c.GetUrrRule(upfID, urrID)
++					if urr == nil {
++						var err error
++						urr, err = node.UPF.AddURR(urrID,
++							// Measure after QoS enforcement. MNOP distinguishes this URR from charging.
++							NewMeasureInformation(true, false),
++							newTotalVolumeThreshold(threshold))
++						if err != nil {
++							c.Log.Errorf("UMC: add URR[%d] on UPF[%s]: %v", urrID, upfID, err)
++							return
++						}
++						urr = c.RegisterUrr(upfID, urr)
++						c.Log.Infof("UMC: install monitoring URR[%d] for usage monitoring data [%s] on UPF[%s], "+
++							"volume threshold %d bytes", urrID, umID, upfID, threshold)
++					}
++				}
++				if !pdrHasUrr(pdr, urrID) {
++					c.PDRAppendURRs(upfID, pdr, []*URR{urr})
++					if pdr.State == RULE_CREATE {
++						pdr.State = RULE_UPDATE
++					}
++				}
+ 			}
+ 		}
+ 	}
+-}
+ 
+-// installMonitoringUrr creates (or updates) the monitoring URR on the UPF of node and attaches
+-// it to the PDRs of node that do not have it yet.
+-func (c *SMContext) installMonitoringUrr(node *DataPathNode, umID string, urrID uint32, threshold uint64) {
+-	upfID := node.UPF.UUID()
+-	urr := c.GetUrrRule(upfID, urrID)
+-	if urr == nil {
+-		var err error
+-		urr, err = node.UPF.AddURR(urrID,
+-			// Measured after QoS enforcement. MNOP (packet counts) also keeps the URR from being
+-			// mistaken for a charging URR (IsChargingRelatedUrr).
+-			NewMeasureInformation(true, false),
+-			newTotalVolumeThreshold(threshold))
+-		if err != nil {
+-			c.Log.Errorf("UMC: add URR[%d] on UPF[%s]: %v", urrID, upfID, err)
+-			return
+-		}
+-		urr = c.RegisterUrr(upfID, urr)
+-		c.Log.Infof("UMC: install monitoring URR[%d] for usage monitoring data [%s] on UPF[%s], "+
+-			"volume threshold %d bytes", urrID, umID, upfID, threshold)
+-	} else if urr.VolumeThreshold != threshold {
++	// New references can restore a shared URR from RULE_REMOVE. Set its pending update afterward.
++	if urr != nil && urr.VolumeThreshold != threshold {
+ 		urr.VolumeThreshold = threshold
+ 		if c.GetUrrState(upfID, urrID) == RULE_CREATE {
+ 			c.SetUrrState(upfID, urrID, RULE_UPDATE)
+@@ -156,18 +188,6 @@ func (c *SMContext) installMonitoringUrr(node *DataPathNode, umID string, urrID
+ 		c.Log.Infof("UMC: update monitoring URR[%d] for usage monitoring data [%s] on UPF[%s], "+
+ 			"volume threshold %d bytes", urrID, umID, upfID, threshold)
+ 	}
+-
+-	for _, tunnel := range []*GTPTunnel{node.UpLinkTunnel, node.DownLinkTunnel} {
+-		if tunnel == nil {
+-			continue
+-		}
+-		pdrs := append([]*PDR{tunnel.PDR}, tunnel.AdditionalPDRs...)
+-		for _, pdr := range pdrs {
+-			if pdr != nil && !pdrHasUrr(pdr, urrID) {
+-				c.PDRAppendURRs(upfID, pdr, []*URR{urr})
+-			}
+-		}
+-	}
+ }
+ 
+ // newTotalVolumeThreshold sets a Volume Threshold on the total (UL + DL) volume (TS 29.244
 diff --git a/internal/context/usage_monitoring_test.go b/internal/context/usage_monitoring_test.go
 index 1a1d76266d99fdd2633be9cb1572c391bfca808a..9abd47ff8574d83057121d3055ddfb28bdb5f001 100644
 --- a/internal/context/usage_monitoring_test.go
@@ -604,6 +743,25 @@ index 1a1d76266d99fdd2633be9cb1572c391bfca808a..9abd47ff8574d83057121d3055ddfb28
 +	})
 +
  }
+diff --git a/internal/context/usage_report.go b/internal/context/usage_report.go
+index 4c09ddd047fbce572b6038e439ee9635c3e9fab9..384b8e172d4f6467619ec248b410a151b523ab6a 100644
+--- a/internal/context/usage_report.go
++++ b/internal/context/usage_report.go
+@@ -9,11 +9,9 @@ import (
+ 
+ // Reporting accumulated usage to the PCF, TS 29.512 clause 4.2.4.10.
+ 
+-// AccuUsageReports returns the accumulated usage reports to send to the PCF for the usage reports
+-// of reports received from the UPFs: one per usage monitoring data whose monitoring is active,
+-// adding up the usage its monitoring URRs (one per anchor UPF) report. The usage reports of the
+-// other URRs are ignored. The UPF reports the usage since its last report (TS 29.244 clause
+-// 5.2.2.3.1), which is what the SMF reports to the PCF.
++// AccuUsageReports sums the received UPF reports by active usage monitoring data ID.
++// It ignores other URRs. Each report carries usage since that counter's last report
++// (TS 29.244 clause 5.2.2.3.1). A shared access UPF counter can include multiple paths.
+ func (c *SMContext) AccuUsageReports(reports []UsageReport) []models.Pcf_SMPolCtrl_AccuUsageReport {
+ 	c.monitoringMu.Lock()
+ 	defer c.monitoringMu.Unlock()
 diff --git a/internal/sbi/processor/datapath.go b/internal/sbi/processor/datapath.go
 index 1f3bdcdc63292a2362be2fa09e027f0e5a96671f..350ca4922970a9423312235adea3d65fd6df894f 100644
 --- a/internal/sbi/processor/datapath.go
@@ -800,7 +958,7 @@ index 82513a0c6cb8f9ab2b0f9a7a72f44f50daea42e0..dda7101f8274f5e53938d9d895d93f1c
  			// Establish PSA2
 diff --git a/internal/context/session_ambr_build.go b/internal/context/session_ambr_build.go
 new file mode 100644
-index 0000000..95e4c3e
+index 0000000000000000000000000000000000000000..95e4c3e14b6e9cd515d5d56efe43669dc6052529
 --- /dev/null
 +++ b/internal/context/session_ambr_build.go
 @@ -0,0 +1,162 @@
@@ -968,7 +1126,7 @@ index 0000000..95e4c3e
 +}
 diff --git a/internal/context/session_ambr_build_internal_test.go b/internal/context/session_ambr_build_internal_test.go
 new file mode 100644
-index 0000000..a7dfc88
+index 0000000000000000000000000000000000000000..a7dfc889565747cc2504b864ed992b86e56052c6
 --- /dev/null
 +++ b/internal/context/session_ambr_build_internal_test.go
 @@ -0,0 +1,146 @@
@@ -1120,18 +1278,16 @@ index 0000000..a7dfc88
 +}
 diff --git a/internal/context/ulcl_usage_monitoring.go b/internal/context/ulcl_usage_monitoring.go
 new file mode 100644
-index 0000000..2ac3ce3
+index 0000000000000000000000000000000000000000..f9548e4cbb378307ed373a6be5d43bda251b168e
 --- /dev/null
 +++ b/internal/context/ulcl_usage_monitoring.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,32 @@
 +package context
 +
-+// AttachUsageMonitoringToPath attaches the existing session-level monitoring URR to the
-+// anchor PDRs of a newly activated ULCL path. ApplyUsageMonitoring runs before ULCL brings
-+// an additional path up, so the ULCL procedure calls this after path activation and before
-+// sending PFCP to the new anchor.
++// AttachUsageMonitoringToPath binds the current session monitoring policy to a newly
++// activated ULCL path. Call it after path activation and before sending PFCP rules.
 +func (c *SMContext) AttachUsageMonitoringToPath(path *DataPath) {
-+	if c == nil || path == nil || !path.Activated || !c.UmcSupported() {
++	if c == nil || !c.UmcSupported() {
 +		return
 +	}
 +
@@ -1156,27 +1312,31 @@ index 0000000..2ac3ce3
 +		return
 +	}
 +
-+	for node := path.FirstDPNode; node != nil; node = node.Next() {
-+		if node.IsAnchorUPF() {
-+			c.installMonitoringUrr(node, umID, urrID, uint64(umData.VolumeThreshold))
-+		}
-+	}
++	c.bindUsageMonitoringToPath(path, umID, urrID, uint64(umData.VolumeThreshold))
 +}
 diff --git a/internal/context/ulcl_usage_monitoring_test.go b/internal/context/ulcl_usage_monitoring_test.go
 new file mode 100644
-index 0000000..76632e9
+index 0000000000000000000000000000000000000000..079122d0c5e33b2276ff3bdf51367ae84f0f8a8e
 --- /dev/null
 +++ b/internal/context/ulcl_usage_monitoring_test.go
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,237 @@
 +package context_test
 +
 +import (
++	"context"
++	"net"
 +	"testing"
 +
 +	"github.com/stretchr/testify/require"
++	"github.com/wmnsk/go-pfcp/ie"
++	goPfcpMessage "github.com/wmnsk/go-pfcp/message"
 +
 +	"github.com/free5gc/openapi/models"
 +	smf_context "github.com/free5gc/smf/internal/context"
++	pfcp_message "github.com/free5gc/smf/internal/pfcp/message"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
++	"github.com/free5gc/smf/pkg/factory"
++	"github.com/free5gc/util/idgenerator"
 +)
 +
 +func TestULCLMonitoringPathSwitchAttachesAndAccountsAnchorsOnce(t *testing.T) {
@@ -1232,9 +1392,174 @@ index 0000000..76632e9
 +	require.Equal(t, []models.Pcf_SMPolCtrl_AccuUsageReport{{RefUmIds: "um1", VolUsage: 48}},
 +		sm.UsageMonitoringDeleteReports())
 +}
++
++func TestULCLMonitoringSharesAccessCounterAcrossPSAs(t *testing.T) {
++	self := smf_context.GetSelf()
++	oldULCL, oldAddr := self.ULCLSupport, self.ExternalAddr
++	oldConfig, oldTEIDs := factory.SmfConfig, smf_context.TeidGenerator
++	t.Cleanup(func() {
++		self.ULCLSupport, self.ExternalAddr = oldULCL, oldAddr
++		factory.SmfConfig, smf_context.TeidGenerator = oldConfig, oldTEIDs
++	})
++	self.ULCLSupport, self.ExternalAddr = true, "127.0.0.1"
++	factory.SmfConfig = &testConfig
++	smf_context.TeidGenerator = idgenerator.NewGenerator(1, 65535)
++
++	const dnn = "internet"
++	newUPNode := func(ip string, interfaces ...models.Nrf_NFMgmt_UPInterfaceType) *smf_context.UPNode {
++		nodeID := pfcptype.NodeID{NodeIdType: pfcptype.NodeIdTypeIpv4Address, IP: net.ParseIP(ip).To4()}
++		ifaces := make([]*factory.InterfaceUpfInfoItem, 0, len(interfaces))
++		for _, iface := range interfaces {
++			ifaces = append(ifaces, &factory.InterfaceUpfInfoItem{
++				InterfaceType: iface, Endpoints: []string{ip}, NetworkInstances: []string{dnn},
++			})
++		}
++		upf := smf_context.NewUPF(&nodeID, ifaces)
++		t.Cleanup(func() {
++			upf.CancelAssociation()
++			smf_context.RemoveUPFNodeByNodeID(nodeID)
++		})
++		upf.EstablishAssociation(context.Background())
++		return &smf_context.UPNode{NodeID: nodeID, UPF: upf}
++	}
++	access := newUPNode("192.0.2.241", "N3", "N9")
++	psa1 := newUPNode("192.0.2.242", "N9")
++	psa2 := newUPNode("192.0.2.243", "N9")
++
++	sm := smf_context.NewSMContext("imsi-208930000002641", 10)
++	t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
++	sm.Smf_PDUSess_SmContextCreateData = &models.Smf_PDUSess_SmContextCreateData{Dnn: dnn}
++	sm.PDUAddress = net.ParseIP("198.51.100.23").To4()
++	sm.SelectedPDUSessionType = 1
++	sm.SmPolicySuppFeat = "3F"
++	sm.SelectedSessionRuleID = "session"
++	sm.SessionRules["session"] = smf_context.NewSessionRule(&models.Pcf_SMPolCtrl_SessionRule{
++		SessRuleId: "session", RefUmData: "um1",
++		AuthSessAmbr: &models.Ambr{Uplink: "1000 Kbps", Downlink: "1000 Kbps"},
++	})
++
++	activatePath := func(psa *smf_context.UPNode, precedence uint32) *smf_context.DataPath {
++		path := smf_context.GenerateDataPath(smf_context.UPPath{access, psa})
++		path.IsDefaultPath = precedence == 255
++		require.NoError(t, path.ActivateTunnelAndPDR(sm, precedence,
++			smf_context.PathQoSBinding{QFI: sm.SelectedSessionRule().DefQosQFI}))
++		sm.Tunnel.AddDataPath(path)
++		return path
++	}
++	pdrsAt := func(node *smf_context.DataPathNode) []*smf_context.PDR {
++		return append(node.UpLinkTunnel.PDRs(), node.DownLinkTunnel.PDRs()...)
++	}
++	monitoringRefs := func(pdr *smf_context.PDR) []*smf_context.URR {
++		var refs []*smf_context.URR
++		for _, urr := range pdr.URR {
++			if _, ok := sm.MonitoringUmID(urr.URRID); ok {
++				refs = append(refs, urr)
++			}
++		}
++		return refs
++	}
++	oldPath := activatePath(psa1, 255)
++	oldPDRs := pdrsAt(oldPath.FirstDPNode)
++	for _, pdr := range oldPDRs {
++		pdr.State = smf_context.RULE_CREATE
++	}
++	const threshold = 26_214_400
++	sm.ApplyUsageMonitoring(umDecision("um1", threshold))
++	newPath := activatePath(psa2, 100)
++	sm.AttachUsageMonitoringToPath(newPath)
++	sm.AttachUsageMonitoringToPath(newPath)
++
++	refs := monitoringRefs(oldPDRs[0])
++	require.Len(t, refs, 1)
++	urr := refs[0]
++	accessID := access.UPF.UUID()
++	require.Same(t, urr, sm.GetUrrRule(accessID, urr.URRID))
++	require.True(t, urr.ReportingTrigger.HasVOLTH())
++	require.True(t, urr.VolumeThresholdIsTotal)
++	require.Equal(t, uint64(threshold), urr.VolumeThreshold)
++	for _, path := range []*smf_context.DataPath{oldPath, newPath} {
++		for _, pdr := range pdrsAt(path.FirstDPNode) {
++			refs := monitoringRefs(pdr)
++			require.Len(t, refs, 1, "access PDR %d", pdr.PDRID)
++			require.Same(t, urr, refs[0])
++		}
++		psa := path.FirstDPNode.Next()
++		require.Nil(t, sm.GetUrrRule(psa.UPF.UUID(), urr.URRID))
++		for _, pdr := range pdrsAt(psa) {
++			require.Empty(t, monitoringRefs(pdr), "PSA PDR %d", pdr.PDRID)
++		}
++	}
++
++	accessIP := oldPath.FirstDPNode.GetNodeIP()
++	sm.PFCPContext[accessIP].RemoteSEID = 123
++	buildRequest := func(pdrs []*smf_context.PDR) *goPfcpMessage.SessionModificationRequest {
++		var urrs []*smf_context.URR
++		for _, pdr := range pdrs {
++			urrs = append(urrs, pdr.URR...)
++		}
++		request, err := pfcp_message.BuildSessionModificationRequest(accessIP, accessID, sm,
++			pdrs, nil, nil, nil, urrs)
++		require.NoError(t, err)
++		wire, err := request.Marshal()
++		require.NoError(t, err)
++		parsed, err := goPfcpMessage.ParseSessionModificationRequest(wire)
++		require.NoError(t, err)
++		return parsed
++	}
++	newPDRs := pdrsAt(newPath.FirstDPNode)
++	request := buildRequest(append(oldPDRs, newPDRs...))
++	require.Len(t, request.CreateURR, 1)
++	require.Len(t, request.CreatePDR, len(newPDRs))
++	updates := make(map[uint16][]uint32)
++	for _, update := range request.UpdatePDR {
++		children, err := update.UpdatePDR()
++		require.NoError(t, err)
++		var id uint16
++		var urrIDs []uint32
++		for _, child := range children {
++			switch child.Type {
++			case ie.PDRID:
++				id, err = child.PDRID()
++			case ie.URRID:
++				var urrID uint32
++				urrID, err = child.URRID()
++				urrIDs = append(urrIDs, urrID)
++			}
++			require.NoError(t, err)
++		}
++		updates[id] = urrIDs
++	}
++	require.Len(t, request.UpdatePDR, len(oldPDRs))
++	for _, pdr := range oldPDRs {
++		require.Equal(t, []uint32{urr.URRID}, updates[pdr.PDRID])
++	}
++
++	sm.PreRemoveDataPath(oldPath)
++	request = buildRequest(oldPDRs)
++	require.Len(t, request.RemovePDR, len(oldPDRs))
++	require.Empty(t, request.RemoveURR)
++	sm.PostRemoveDataPath()
++	require.Same(t, urr, sm.GetUrrRule(accessID, urr.URRID))
++	require.Nil(t, sm.BeginUsageMonitoringUpdate())
++
++	sm.PreRemoveDataPath(newPath)
++	require.Len(t, buildRequest(newPDRs).RemoveURR, 1)
++	final := smf_context.UsageReport{
++		UrrId: urr.URRID, UpfId: accessID, TotalVolume: 32,
++		ReportTpye: models.Chf_ConvCharging_TriggerType_FINAL,
++		ReportIdentity: smf_context.UsageReportIdentity{
++			UsageReportSequenceNumber: 7, HasUsageReportSequenceNumber: true,
++		},
++	}
++	sm.RecordUsageMonitoringReports([]smf_context.UsageReport{final})
++	sm.PostRemoveDataPath()
++	sm.RecordUsageMonitoringReports([]smf_context.UsageReport{final})
++	require.Equal(t, []models.Pcf_SMPolCtrl_AccuUsageReport{{RefUmIds: "um1", VolUsage: 32}},
++		sm.UsageMonitoringDeleteReports())
++}
 diff --git a/internal/sbi/processor/session_ambr_modify.go b/internal/sbi/processor/session_ambr_modify.go
 new file mode 100644
-index 0000000..a7b529d
+index 0000000000000000000000000000000000000000..a7b529d9bc16b3086bcf203d75f109d44a0df74f
 --- /dev/null
 +++ b/internal/sbi/processor/session_ambr_modify.go
 @@ -0,0 +1,263 @@
@@ -1503,7 +1828,7 @@ index 0000000..a7b529d
 +}
 diff --git a/internal/sbi/processor/session_ambr_modify_internal_test.go b/internal/sbi/processor/session_ambr_modify_internal_test.go
 new file mode 100644
-index 0000000..30f519f
+index 0000000000000000000000000000000000000000..30f519f780d3472a943110e6e95ebdd6e48437ee
 --- /dev/null
 +++ b/internal/sbi/processor/session_ambr_modify_internal_test.go
 @@ -0,0 +1,138 @@

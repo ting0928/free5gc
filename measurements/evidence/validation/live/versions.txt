@@ -1,0 +1,6 @@
+kernel=7.0.0-44-generic
+gtp5g=0.10.3
+srcversion=BEA52CD79B359C440E78917
+91128cb18666923ddeed202730d7063d146fe0cbe07fa5744c4f44030136c8f8  /home/star/umc-validation.4xLBtgMp/core/bin/smf
+af77ae3424d4a6b814353a063df87ab0112f2f7720e2fcd06b933935076ab618  /home/star/umc-validation.4xLBtgMp/core/bin/pcf
+b5de28d7be856c6a903b7ec44c13d297305059d521b662a3d567fa463bb113cd  /home/star/umc-validation.4xLBtgMp/ran/build/free-ran-ue

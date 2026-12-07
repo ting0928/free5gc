@@ -1,0 +1,1 @@
+ulcl: receiver 32119200; threshold 26214969; terminal 5928631; UDR debit 32143600; UDR and reconnect 20285200; URR minus receiver 24400 bytes (0.07597%)

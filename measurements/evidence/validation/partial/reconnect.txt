@@ -1,0 +1,1 @@
+2026-12-07T14:24:42.456324910Z[36m [INFO][PCF][SMpolicy] [0mUMC: session usage monitoring [umc-limit-1] for SM policy [imsi-208930000000001-4~40dacfb8-8f4f-4dd0-95fe-7fb756477d0d], volume threshold 8710371 bytes (34924771 of 52428800 bytes remaining)
