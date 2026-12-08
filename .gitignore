@@ -46,6 +46,7 @@ log/
 
 # build
 bin/
+/measurements/console/umc-console
 run.pid
 # release
 release/src
