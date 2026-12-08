@@ -5,6 +5,7 @@ go 1.26.2
 replace github.com/free5gc/pcf => ../../NFs/pcf
 
 require (
+	github.com/free5gc/nas v1.2.4-0.20260707083822-348faf940c55
 	github.com/free5gc/openapi v1.3.1-0.20261130024651-2520c432d4ed
 	github.com/free5gc/pcf v0.0.0-00010101000000-000000000000
 	gopkg.in/yaml.v2 v2.4.0
