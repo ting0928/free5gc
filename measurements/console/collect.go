@@ -71,7 +71,7 @@ func checkNamespace(name string) error {
 
 const (
 	commandTimeout = 3 * time.Second
-	maxThroughput  = 900 // samples kept, one a second
+	maxThroughput  = 3600 // samples kept, one a second: the last hour of a run
 	updatingWindow = 5 * time.Second
 	statusNone     = "none"
 	statusRunning  = "running"
@@ -138,6 +138,8 @@ type runState struct {
 
 	lastRx     *rxSample
 	throughput []throughputPoint
+	// Unix milliseconds of the run's first sample, kept when old samples are dropped.
+	throughputStart int64
 
 	errors map[string]string
 }
@@ -395,6 +397,9 @@ func (s *runState) addRx(at time.Time, rx uint64) {
 	if last := s.lastRx; last != nil && rx >= last.bytes && at.After(last.at) {
 		mbps := float64(rx-last.bytes) * 8 / at.Sub(last.at).Seconds() / 1e6
 		s.throughput = append(s.throughput, throughputPoint{T: at.UnixMilli(), Mbps: mbps})
+		if s.throughputStart == 0 {
+			s.throughputStart = at.UnixMilli()
+		}
 		if len(s.throughput) > maxThroughput {
 			s.throughput = s.throughput[len(s.throughput)-maxThroughput:]
 		}
@@ -467,8 +472,11 @@ type Live struct {
 	URRThreshold    *int64            `json:"urrThreshold"`
 	AMBR            ambrTable         `json:"ambr"`
 	Throughput      []throughputPoint `json:"throughput"`
-	QERUpdates      []qerUpdate       `json:"qerUpdates"`
-	Errors          []string          `json:"errors"`
+	// Unix milliseconds of the run's first throughput sample: the chart's 0 s, also once the
+	// samples of a run longer than an hour start to be dropped.
+	ThroughputStart int64       `json:"throughputStart,omitempty"`
+	QERUpdates      []qerUpdate `json:"qerUpdates"`
+	Errors          []string    `json:"errors"`
 }
 
 type qerUpdate struct {
@@ -527,7 +535,7 @@ func (c *Collector) Snapshot() Live {
 		live.URRThreshold = &s.logs.URR[n-1].Bytes
 	}
 	live.AMBR = buildAMBRTable(s, now)
-	live.Throughput = append(live.Throughput, s.throughput...)
+	live.Throughput, live.ThroughputStart = append(live.Throughput, s.throughput...), s.throughputStart
 	for _, e := range s.logs.QERUpdates {
 		live.QERUpdates = append(live.QERUpdates, qerUpdate{
 			T: e.Time.UnixMilli(), UL: e.ULBps / 1000, DL: e.DLBps / 1000, Text: e.Text,

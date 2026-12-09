@@ -9,6 +9,8 @@ core=$(realpath "$1"); ran=$(realpath "$2"); qer=$(realpath "$3"); source_ns=$4
 scripts=$(cd "$(dirname "$0")" && pwd)
 limit=${LIMIT_BYTES:-52428800}
 [[ $limit =~ ^[1-9][0-9]{0,14}$ ]] || { echo 'LIMIT_BYTES must be a positive integer of at most 15 digits' >&2; exit 2; }
+seconds=${TRAFFIC_SECONDS:-50}
+[[ $seconds =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( seconds <= 86400 )) || { echo 'TRAFFIC_SECONDS must be 0 (until stopped) or 1-86400 seconds' >&2; exit 2; }
 [[ -n $source_ns && $source_ns != */* && -x $qer && -x $ran/build/free-ran-ue ]]
 for nf in upf nrf amf smf udr pcf udm nssf ausf chf; do test -x "$core/bin/$nf"; done
 sudo -n ip netns exec "$source_ns" true
@@ -99,7 +101,7 @@ net "$qer" list qer > "$out/qer-before.json"
 net iperf3 -s -1 -B 10.0.1.1 -p 5273 > iperf-server.log 2>&1 &
 for _ in {1..50}; do net ss -Hln 'sport = :5273' | grep -q . && break; sleep .1; done
 net ss -Hln 'sport = :5273' | grep -q .
-sudo -n ip netns exec "$u" iperf3 -c 10.0.1.1 -p 5273 -B "$ueip" -u -b 20M -l 1200 -t 50 -R -J > "$out/regression.json" & traffic=$!
+sudo -n ip netns exec "$u" iperf3 -c 10.0.1.1 -p 5273 -B "$ueip" -u -b 20M -l 1200 -t "$seconds" -R -J > "$out/regression.json" & traffic=$!
 for point in "${steps[@]}"; do
     read -r label ul dl <<< "$point"; observed=false
     while kill -0 "$traffic" 2>/dev/null; do
@@ -111,7 +113,16 @@ for point in "${steps[@]}"; do
     done
     "$observed" || { echo "No UL $ul / DL $dl kbit/s kernel QER in $c" >&2; exit 1; }
 done
-wait "$traffic"; jq -e '.error == null and .end.sum_received.bytes > 0' "$out/regression.json" >/dev/null
+# A stop file ends the traffic early; with sudo's use_pty, the background sudo commands read the
+# terminal, so a key press cannot be relied on.
+if (( seconds == 0 )); then echo "All ${#steps[@]} steps observed. Traffic keeps running; to stop it and finish the run: touch $(printf %q "$out/stop")" >&2; fi
+stopped=false
+while kill -0 "$traffic" 2>/dev/null; do
+    if [[ -e $out/stop ]]; then ns_signal "$u" INT iperf3; stopped=true; break; fi
+    sleep .5
+done
+wait "$traffic" || "$stopped"
+jq -e --argjson stopped "$stopped" '(.error == null or ($stopped and (.error | startswith("interrupt - ")))) and .end.sum_received.bytes > 0' "$out/regression.json" >/dev/null
 ns_signal "$u" INT free-ran-ue
 wait_log pcf.log '204 .*POST.*/sm-policies/.*/delete'
 remaining > "$out/regression.after"

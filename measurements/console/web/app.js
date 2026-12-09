@@ -391,7 +391,7 @@ function renderChart(data) {
   const points = data.throughput;
   box.replaceChildren();
   const width = Math.max(320, box.clientWidth || 640);
-  const height = 276;
+  let height = 276;
   const m = { left: 44, right: 16, top: 46, bottom: 30 };
   const plotW = width - m.left - m.right;
   const plotH = height - m.top - m.bottom;
@@ -405,14 +405,44 @@ function renderChart(data) {
     return;
   }
 
-  const t0 = points[0].t;
+  // 0 s is the run's first sample; a run longer than an hour shows its last hour.
+  const t0 = data.throughputStart || points[0].t;
   const seconds = (t) => (t - t0) / 1000;
+  const firstS = seconds(points[0].t);
   const lastS = seconds(points[points.length - 1].t);
-  const xMax = Math.max(60, Math.ceil(lastS / 10) * 10);
+  const maxTicks = Math.max(2, Math.floor(plotW / 90));
+  const xStep = [10, 30, 60, 120, 300, 600, 900].find((step) => (lastS - firstS) / step <= maxTicks) ?? 1800;
+  const xMin = Math.floor(firstS / xStep) * xStep;
+  const xMax = Math.max(xMin + 60, Math.ceil(lastS / xStep) * xStep);
+  const x = (s) => m.left + ((s - xMin) / (xMax - xMin)) * plotW;
+
+  // Each QER update: a vertical line up to its label. A label takes the lowest row where it does
+  // not run into another; the chart grows upwards for the rows beyond two.
+  const events = svg('g', { class: 'event' });
+  root.append(events);
+  const rowRight = [];
+  const labels = [];
+  for (const update of data.qerUpdates) {
+    const s = seconds(update.t);
+    if (s < xMin || s > xMax) continue;
+    const px = x(s);
+    const label = svg('text', { x: px + 4, y: 0 }, `QER → ${fmtKbps(update.dl)}`);
+    events.append(label);
+    const w = label.getBBox().width;
+    const end = px + 4 + w > width - 4;
+    const left = end ? px - 4 - w : px + 4;
+    let row = rowRight.findIndex((right) => left > right + 6);
+    if (row < 0) row = rowRight.length;
+    rowRight[row] = left + w;
+    labels.push({ label, px, end, row });
+  }
+  m.top += Math.max(0, rowRight.length - 2) * 17;
+  height = m.top + plotH + m.bottom;
+  root.setAttribute('viewBox', `0 0 ${width} ${height}`);
+
   const peak = Math.max(...points.map((p) => p.mbps));
   const yStep = peak > 50 ? 10 : 5;
   const yMax = Math.max(25, Math.ceil((peak * 1.1) / yStep) * yStep);
-  const x = (s) => m.left + (s / xMax) * plotW;
   const y = (v) => m.top + plotH - (v / yMax) * plotH;
 
   const grid = svg('g', { class: 'grid' });
@@ -420,39 +450,24 @@ function renderChart(data) {
     if (v > 0) grid.append(svg('line', { x1: m.left, x2: m.left + plotW, y1: y(v), y2: y(v) }));
     root.append(svg('text', { x: m.left - 8, y: y(v) + 4, 'text-anchor': 'end' }, String(v)));
   }
-  const xStep = xMax > 120 ? 30 : 10;
-  for (let s = 0; s <= xMax; s += xStep) {
-    root.append(svg('text', { x: x(s), y: m.top + plotH + 18, 'text-anchor': 'middle' }, `${s} s`));
+  for (let s = xMin; s <= xMax; s += xStep) {
+    root.append(svg('text', { x: x(s), y: m.top + plotH + 18, 'text-anchor': 'middle' }, xStep >= 60 ? `${s / 60} min` : `${s} s`));
   }
   root.append(grid);
   root.append(svg('line', { class: 'axis-line', x1: m.left, x2: m.left + plotW, y1: y(0), y2: y(0) }));
 
-  // Each QER update: a vertical line up to its label. A label that would run into the one before
-  // moves up a row, its line with it.
-  const events = svg('g', { class: 'event' });
-  root.append(events);
-  const rowRight = [-Infinity, -Infinity];
-  for (const update of data.qerUpdates) {
-    const s = seconds(update.t);
-    if (s < 0 || s > xMax) continue;
-    const px = x(s);
-    const label = svg('text', { x: px + 4, y: 0 }, `QER → ${fmtKbps(update.dl)}`);
-    events.append(label);
-    const w = label.getBBox().width;
-    const end = px + 4 + w > width - 4;
-    const left = end ? px - 4 - w : px + 4;
-    const row = left > rowRight[0] + 6 ? 0 : 1;
-    rowRight[row] = left + w;
+  root.append(events); // above the grid
+  for (const { label, px, end, row } of labels) {
     const labelY = m.top - 12 - row * 17;
     label.setAttribute('x', end ? px - 4 : px + 4);
     label.setAttribute('y', labelY);
     label.setAttribute('text-anchor', end ? 'end' : 'start');
-    events.append(svg('line', { x1: px, x2: px, y1: labelY - 10, y2: m.top + plotH }));
+    events.prepend(svg('line', { x1: px, x2: px, y1: labelY - 10, y2: m.top + plotH })); // under the labels
   }
 
   const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(seconds(p.t)).toFixed(1)},${y(p.mbps).toFixed(1)}`).join('');
   const lastX = x(lastS).toFixed(1);
-  root.append(svg('path', { class: 'wash', d: `${line}L${lastX},${y(0)}L${x(0)},${y(0)}Z` }));
+  root.append(svg('path', { class: 'wash', d: `${line}L${lastX},${y(0)}L${x(firstS).toFixed(1)},${y(0)}Z` }));
   root.append(svg('path', { class: 'series', d: line }));
   const last = points[points.length - 1];
   root.append(svg('circle', { class: 'end-dot', cx: lastX, cy: y(last.mbps), r: 4 }));
@@ -491,7 +506,7 @@ function renderChart(data) {
   };
   const nearest = (clientX) => {
     const rect = root.getBoundingClientRect();
-    const s = ((clientX - rect.left) * (width / rect.width) - m.left) / plotW * xMax;
+    const s = xMin + ((clientX - rect.left) * (width / rect.width) - m.left) / plotW * (xMax - xMin);
     let best = 0;
     points.forEach((p, i) => { if (Math.abs(seconds(p.t) - s) < Math.abs(seconds(points[best].t) - s)) best = i; });
     return best;
@@ -523,7 +538,9 @@ function renderChartTable(data, t0) {
   body.replaceChildren(...rows.map((r) => el('tr', {},
     el('td', { text: ((r.t - base) / 1000).toFixed(1) }), el('td', { text: r.mbps }), el('td', { text: r.event }))));
 }
-document.querySelector('.table-view').addEventListener('toggle', () => { if (live.data) renderChartTable(live.data, live.data.throughput.length ? live.data.throughput[0].t : null); });
+document.querySelector('.table-view').addEventListener('toggle', () => {
+  if (live.data) renderChartTable(live.data, live.data.throughput.length ? live.data.throughputStart || live.data.throughput[0].t : null);
+});
 window.addEventListener('resize', () => { if (!$('page-live').hidden) renderLive(); });
 
 // ---------- Start ----------

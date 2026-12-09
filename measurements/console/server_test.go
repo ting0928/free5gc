@@ -192,8 +192,8 @@ func TestCheckSettings(t *testing.T) {
 		{"not encodable", checkRequest(52428800, ruleJSON{50, "125001 bps", "10 Mbps"}), []string{"The SMF cannot encode"}, nil},
 		{"no change", checkRequest(52428800, ruleJSON{100, "5 Mbps", "5 Mbps"}, ruleJSON{0, "5 Mbps", "5 Mbps"}), []string{"No rule changes the rate"}, nil},
 		{"first step not below iperf", checkRequest(52428800, ruleJSON{50, "25 Mbps", "25 Mbps"}, ruleJSON{0, "1 Mbps", "1 Mbps"}), nil, []string{"is not below 20 Mbps"}},
-		{"last step too late", checkRequest(52428800, ruleJSON{50, "2 Mbps", "2 Mbps"}, ruleJSON{0, "1 Mbps", "1 Mbps"}), nil, []string{"at about 115 s"}},
-		{"never reached", checkRequest(52428800, ruleJSON{50, "0 Kbps", "0 Kbps"}, ruleJSON{0, "1 Mbps", "1 Mbps"}), nil, []string{"Estimated last step: never"}},
+		{"last step too late", checkRequest(52428800, ruleJSON{50, "2 Mbps", "2 Mbps"}, ruleJSON{0, "1 Mbps", "1 Mbps"}), nil, []string{"at about 115 s", "TRAFFIC_SECONDS=0"}},
+		{"never reached", checkRequest(52428800, ruleJSON{50, "0 Kbps", "0 Kbps"}, ruleJSON{0, "1 Mbps", "1 Mbps"}), nil, []string{"will never happen", "usage stops growing"}},
 		{"slow from the start", checkRequest(10485760, ruleJSON{100, "1 Mbps", "1 Mbps"}, ruleJSON{0, "500 Kbps", "500 Kbps"}), nil, []string{"at about 84 s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

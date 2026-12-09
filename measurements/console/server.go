@@ -29,12 +29,12 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-// The demo's traffic: demo.sh runs iperf3 at 20 Mbps for 50 seconds.
+// The demo's traffic: demo.sh runs iperf3 at 20 Mbps, by default for 50 seconds.
 const (
 	defaultLimitBytes = 52428800
 	maxLimitBytes     = 999999999999999 // 15 digits, as seed-quota.sh and demo.sh accept
 	iperfBps          = 20_000_000
-	lastStepDeadline  = 45 // seconds: demo.sh must see the last step before iperf3 ends
+	lastStepDeadline  = 45 // seconds: demo.sh must see the last step before iperf3 ends by default
 )
 
 type server struct {
@@ -287,13 +287,13 @@ func (s *server) check(content []byte, profile int, limit int64, rules []factory
 			"The DL rate of the first step, %s, is not below 20 Mbps: iperf sends 20 Mbps, so no slowdown would show", steps[0].Downlink))
 	}
 	result.Steps = estimateSteps(limit, rules, initial, steps)
-	if last := result.Steps[len(result.Steps)-1]; last.Seconds == nil || *last.Seconds > lastStepDeadline {
-		when := "never (a rate before it is 0)"
-		if last.Seconds != nil {
-			when = fmt.Sprintf("at about %.0f s", *last.Seconds)
-		}
+	if last := result.Steps[len(result.Steps)-1]; last.Seconds == nil {
+		result.Warnings = append(result.Warnings,
+			"The last step will never happen (the rate before it is 0, so usage stops growing): demo.sh would wait for it and fail")
+	} else if *last.Seconds > lastStepDeadline {
 		result.Warnings = append(result.Warnings, fmt.Sprintf(
-			"Estimated last step: %s, later than %d s: iperf runs for only 50 s, so demo.sh would wait for it and fail", when, lastStepDeadline))
+			"The last step is expected at about %.0f s, later than %d s: iperf runs for 50 s by default, so demo.sh would wait for it and fail; TRAFFIC_SECONDS=0 keeps the traffic running and lifts this limit",
+			*last.Seconds, lastStepDeadline))
 	}
 	if len(result.Errors) > 0 {
 		return result, nil

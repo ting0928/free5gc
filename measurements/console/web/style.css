@@ -164,7 +164,7 @@ th { text-align: left; font-weight: 600; font-size: 13px; color: var(--text-seco
 .chart .axis-line { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
 .chart text { fill: var(--text-secondary); font-size: 11px; font-family: var(--font); font-variant-numeric: tabular-nums; }
 .chart .event line { stroke: var(--text-secondary); stroke-width: 1; shape-rendering: crispEdges; }
-.chart .event text { fill: var(--text-primary); font-size: 12px; font-weight: 600; }
+.chart .event text { fill: var(--text-primary); font-size: 12px; font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
 .chart .series { fill: none; stroke: var(--series-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .wash { fill: var(--series-1-wash); stroke: none; }
 .chart .end-dot { fill: var(--series-1); stroke: var(--surface); stroke-width: 2; }

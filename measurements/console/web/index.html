@@ -33,7 +33,7 @@
         <span class="equals">=</span>
         <output id="limit-bytes" for="limit-mib">52,428,800 bytes</output>
       </div>
-      <p class="hint">The quota left when the demo starts. iperf downloads at 20 Mbps for 50 s.</p>
+      <p class="hint">The quota left when the demo starts. iperf downloads at 20 Mbps, for 50 s by default.</p>
     </div>
 
     <div class="card">
@@ -72,6 +72,7 @@
         <button type="button" id="copy" class="secondary">Copy</button>
       </div>
       <p class="hint"><code>LIMIT_BYTES</code> is written to the database only with <code>SEED_FIXTURE=1</code>; without it, demo.sh only checks that the source subscriber's limit equals it.</p>
+      <p class="hint">To keep the traffic running, put <code>TRAFFIC_SECONDS=0</code> before the command: after the last step, demo.sh prints a <code>touch …/stop</code> line, and running it stops the traffic and finishes the run. A number of seconds works too, such as <code>TRAFFIC_SECONDS=300</code>.</p>
     </div>
   </section>
 

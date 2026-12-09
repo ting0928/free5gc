@@ -161,6 +161,7 @@ func TestCollectorRunningDemo(t *testing.T) {
 			map[string]any{"t": float64(at(t, "2026-12-07T14:21:01Z").UnixMilli()), "mbps": float64(20)},
 			map[string]any{"t": float64(at(t, "2026-12-07T14:21:03Z").UnixMilli()), "mbps": float64(10)},
 		},
+		"throughputStart": float64(at(t, "2026-12-07T14:21:01Z").UnixMilli()),
 		"qerUpdates": []any{
 			map[string]any{"t": float64(at(t, "2026-12-07T14:19:50.131988939Z").UnixMilli()), "ul": float64(10000), "dl": float64(10000), "text": "UL 10 Mbps DL 10 Mbps"},
 			map[string]any{"t": float64(at(t, "2026-12-07T14:20:09.898422840Z").UnixMilli()), "ul": float64(1000), "dl": float64(1000), "text": "UL 1 Mbps DL 1 Mbps"},
@@ -174,6 +175,27 @@ func TestCollectorRunningDemo(t *testing.T) {
 	}
 	if strings.Contains(string(encoded), "imsi-") || strings.Contains(string(encoded), "SM policy") {
 		t.Errorf("live data leaks log content: %s", encoded)
+	}
+}
+
+// A run that keeps its traffic going keeps the last hour of samples, and the time of its first.
+func TestCollectorKeepsLastHour(t *testing.T) {
+	var s runState
+	start := at(t, "2026-12-07T14:20:00Z")
+	for i := range maxThroughput + 11 {
+		s.addRx(start.Add(time.Duration(i)*time.Second), uint64(i)*2_500_000)
+	}
+	if len(s.throughput) != maxThroughput {
+		t.Fatalf("%d samples, want %d", len(s.throughput), maxThroughput)
+	}
+	if got, want := s.throughput[0].T, start.Add(11*time.Second).UnixMilli(); got != want {
+		t.Errorf("first sample kept at %d, want %d", got, want)
+	}
+	if got, want := s.throughputStart, start.Add(time.Second).UnixMilli(); got != want {
+		t.Errorf("throughputStart %d, want %d (the run's first sample)", got, want)
+	}
+	if mbps := s.throughput[len(s.throughput)-1].Mbps; mbps != 20 {
+		t.Errorf("last sample %v Mbps, want 20", mbps)
 	}
 }
 
