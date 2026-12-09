@@ -57,6 +57,10 @@ SEED_FIXTURE=1 bash demo.sh "$CORE_DIR" "$RAN_DIR" "$GTP5G_TUNNEL" "$SOURCE_NS" 
 
 此模式只在新 namespace 的 NRF 設定副本停用 OAuth，並驗證兩次寫入相同額度都得到 `PATCH 204`、`GET 200`。預設不設 `SEED_FIXTURE`，會保留原設定，並要求來源已有 50 MiB 訂閱上限。`seed-quota.sh` 在一般授權模式從環境取得 `UDR_BEARER_TOKEN`，不會輸出 token。訂閱上限由 provisioning 寫入，剩餘額度由 `PATCH sm-data` 寫入。不是用 `PUT usage-monitoring`。
 
+`LIMIT_BYTES` 指定訂閱上限（bytes，預設 52428800，即 50 MiB）：`SEED_FIXTURE=1` 時寫入資料庫，否則只用來檢查來源已有的上限。若已在 `console/` 執行 `go build -o umc-console .`，腳本會用 `umc-console expect` 從這次複製的 `pcfcfg.yaml` 算出要等待的 QER 速率，沒有這個執行檔時沿用固定的 10 Mbps 與 1 Mbps。
+
+`TRAFFIC_SECONDS` 指定 iperf3 送 20 Mbps 下行流量的秒數（預設 50，最多 86400）。設為 `0` 時流量會一直送：所有降速步驟都出現後，腳本印出 `touch <Evidence 目錄>/stop`，執行它就會停止流量並完成這次 run，`regression.json` 會記錄 iperf3 被中斷。設成秒數時，在最後一次降速之後建立這個檔案也會提早停止。停止方式不用按鍵：sudo 的 `use_pty` 會讓背景的 sudo 讀走 terminal 的輸入。
+
 再加 `MONTHLY_FIXTURE=1` 會在此隔離副本設定已逾期的月額度與 10 bytes 舊餘額。`monthly.txt` 記錄 PCF 建立 policy 後的餘額與下一個重置日期。
 
 4. 把輸出第一行 `Evidence:` 的目錄代入上面的 `verify-signalling.py` 與 `analyze.py`。`private/` 含訂閱資料、MongoDB 與憑證副本，不得上傳或打包分享。關閉 namespace 不會自動清除此目錄。

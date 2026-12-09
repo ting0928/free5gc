@@ -7,12 +7,20 @@ if (( $# != 5 || EUID == 0 )); then
 fi
 core=$(realpath "$1"); ran=$(realpath "$2"); qer=$(realpath "$3"); source_ns=$4
 scripts=$(cd "$(dirname "$0")" && pwd)
+limit=${LIMIT_BYTES:-52428800}
+[[ $limit =~ ^[1-9][0-9]{0,14}$ ]] || { echo 'LIMIT_BYTES must be a positive integer of at most 15 digits' >&2; exit 2; }
+seconds=${TRAFFIC_SECONDS:-50}
+[[ $seconds =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( seconds <= 86400 )) || { echo 'TRAFFIC_SECONDS must be 0 (until stopped) or 1-86400 seconds' >&2; exit 2; }
 [[ -n $source_ns && $source_ns != */* && -x $qer && -x $ran/build/free-ran-ue ]]
 for nf in upf nrf amf smf udr pcf udm nssf ausf chf; do test -x "$core/bin/$nf"; done
 sudo -n ip netns exec "$source_ns" true
 grep -q 'QoS Enable: 1' /proc/gtp5g/qos
 mkdir -p "$5"; out=$(mktemp -d "$(realpath "$5")/run.XXXXXXXX"); echo "Evidence: $out"
 sandbox="$out/private"; mkdir "$sandbox"; cp -R "$core/config" "$core/cert" "$sandbox/"; cd "$sandbox"
+console=${UMC_CONSOLE:-$scripts/console/umc-console}
+if [[ -x $console ]]; then steps=$("$console" expect --pcfcfg config/pcfcfg.yaml)
+else steps=$'mid 10000 10000\nlow 1000 1000'; fi
+mapfile -t steps <<< "$steps"
 if [[ ${SEED_FIXTURE:-0} == 1 ]]; then
     sed -i -E 's/^([[:space:]]*oauth:[[:space:]]*)true/\1false/' config/nrfcfg.yaml
     grep -Eq '^[[:space:]]*oauth:[[:space:]]*false' config/nrfcfg.yaml
@@ -62,7 +70,7 @@ wait_log upf.log handleAssociationSetupRequest
 if [[ ${SEED_FIXTURE:-0} == 1 ]]; then
     wait_log udr.log 'register.*success|start SBI server|listen on 127.0.0.4'
     for _ in 1 2; do
-        sudo -n env CORE_NS="$c" UDR_AUTH_MODE=oauth-off UDR_LAB_ONLY=1 bash "$scripts/seed-quota.sh" >> "$out/seed.log"
+        sudo -n env LIMIT_BYTES="$limit" CORE_NS="$c" UDR_AUTH_MODE=oauth-off UDR_LAB_ONLY=1 bash "$scripts/seed-quota.sh" >> "$out/seed.log"
     done
     if [[ ${MONTHLY_FIXTURE:-0} == 1 ]]; then
         store 'const now=new Date(), first=new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()-2,1));
@@ -74,7 +82,7 @@ if [[ ${SEED_FIXTURE:-0} == 1 ]]; then
             if(r.matchedCount!==1) quit(2); print("Previous period: 10 bytes, expired "+past.toISOString());' > "$out/monthly.txt"
     fi
 fi
-store 'const d=db.getCollection("policyData.ues.smData").findOne({ueId:"imsi-208930000000001"}); if(Number(d?.umDataLimits?.["umc-limit-1"]?.usageLimit?.totalVolume)!==52428800) quit(2);' >/dev/null
+store 'const d=db.getCollection("policyData.ues.smData").findOne({ueId:"imsi-208930000000001"}); if(Number(d?.umDataLimits?.["umc-limit-1"]?.usageLimit?.totalVolume)!=='"$limit"') quit(2);' >/dev/null
 net tcpdump -Z "$(id -un)" -i any -U -s0 -w "$sandbox/control.pcap" 'udp port 8805 or sctp port 38412' > capture.log 2>&1 & cap=$!
 wait_log capture.log 'listening on'
 sudo -n ip netns exec "$g" "$ran/build/free-ran-ue" gnb -c "$ran/config/gnb.yaml" > gnb.log 2>&1 &
@@ -83,7 +91,7 @@ sudo -n ip netns exec "$u" "$ran/build/free-ran-ue" ue -c "$ran/config/ue.yaml" 
 wait_log ue.log 'PDU session establishment complete'
 if [[ ${MONTHLY_FIXTURE:-0} == 1 ]]; then
     store 'const d=db.getCollection("policyData.ues.smData.usageMonData").findOne({ueId:"imsi-208930000000001",limitId:"umc-limit-1"});
-        if(Number(d?.allowedUsage?.totalVolume)!==52428800 || !(new Date(d.resetTime)>new Date())) quit(2);
+        if(Number(d?.allowedUsage?.totalVolume)!=='"$limit"' || !(new Date(d.resetTime)>new Date())) quit(2);
         print("After policy creation: "+Number(d.allowedUsage.totalVolume)+" bytes, next reset "+new Date(d.resetTime).toISOString());' >> "$out/monthly.txt"
 fi
 for _ in {1..60}; do sudo -n ip -n "$u" -4 addr show ueTun0 2>/dev/null | grep -q 'inet ' && break; sleep .1; done
@@ -93,19 +101,28 @@ net "$qer" list qer > "$out/qer-before.json"
 net iperf3 -s -1 -B 10.0.1.1 -p 5273 > iperf-server.log 2>&1 &
 for _ in {1..50}; do net ss -Hln 'sport = :5273' | grep -q . && break; sleep .1; done
 net ss -Hln 'sport = :5273' | grep -q .
-sudo -n ip netns exec "$u" iperf3 -c 10.0.1.1 -p 5273 -B "$ueip" -u -b 20M -l 1200 -t 50 -R -J > "$out/regression.json" & traffic=$!
-for point in 'mid 10000' 'low 1000'; do
-    read -r label kbit <<< "$point"; observed=false
+sudo -n ip netns exec "$u" iperf3 -c 10.0.1.1 -p 5273 -B "$ueip" -u -b 20M -l 1200 -t "$seconds" -R -J > "$out/regression.json" & traffic=$!
+for point in "${steps[@]}"; do
+    read -r label ul dl <<< "$point"; observed=false
     while kill -0 "$traffic" 2>/dev/null; do
         rules=$(net "$qer" list qer)
-        if jq -e --argjson k "$kbit" 'any(.[]; .QFI == 0 and .MBR.UL_Kbps == $k and .MBR.DL_Kbps == $k)' <<< "$rules" >/dev/null; then
+        if jq -e --argjson ul "$ul" --argjson dl "$dl" 'any(.[]; .QFI == 0 and .MBR.UL_Kbps == $ul and .MBR.DL_Kbps == $dl)' <<< "$rules" >/dev/null; then
             printf '%s\n' "$rules" > "$out/qer-$label.json"; remaining > "$out/remaining-$label.txt"; observed=true; break
         fi
         sleep .25
     done
-    "$observed" || { echo "No $kbit kbit/s kernel QER in $c" >&2; exit 1; }
+    "$observed" || { echo "No UL $ul / DL $dl kbit/s kernel QER in $c" >&2; exit 1; }
 done
-wait "$traffic"; jq -e '.error == null and .end.sum_received.bytes > 0' "$out/regression.json" >/dev/null
+# A stop file ends the traffic early; with sudo's use_pty, the background sudo commands read the
+# terminal, so a key press cannot be relied on.
+if (( seconds == 0 )); then echo "All ${#steps[@]} steps observed. Traffic keeps running; to stop it and finish the run: touch $(printf %q "$out/stop")" >&2; fi
+stopped=false
+while kill -0 "$traffic" 2>/dev/null; do
+    if [[ -e $out/stop ]]; then ns_signal "$u" INT iperf3; stopped=true; break; fi
+    sleep .5
+done
+wait "$traffic" || "$stopped"
+jq -e --argjson stopped "$stopped" '(.error == null or ($stopped and (.error | startswith("interrupt - ")))) and .end.sum_received.bytes > 0' "$out/regression.json" >/dev/null
 ns_signal "$u" INT free-ran-ue
 wait_log pcf.log '204 .*POST.*/sm-policies/.*/delete'
 remaining > "$out/regression.after"

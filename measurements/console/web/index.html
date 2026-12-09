@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UMC Demo Console</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-inner">
+    <h1>UMC Demo Console</h1>
+    <nav class="tabs" role="tablist" aria-label="Pages">
+      <button type="button" role="tab" id="tab-settings" aria-controls="page-settings" aria-selected="true">Settings</button>
+      <button type="button" role="tab" id="tab-live" aria-controls="page-live" aria-selected="false" tabindex="-1">Live</button>
+    </nav>
+    <span id="connection" class="connection" hidden>Lost the connection to umc-console</span>
+  </div>
+</header>
+
+<main>
+  <section id="page-settings" role="tabpanel" aria-labelledby="tab-settings">
+    <p class="lead">Set the quota and the throttling rules <strong>before</strong> a demo. Saving rewrites <code id="cfg-path">—</code>; demo.sh copies this configuration when it starts, so later changes do not affect a demo already running.</p>
+    <div id="settings-error" class="banner banner-critical" role="alert" hidden></div>
+    <div id="running-banner" class="banner banner-warning" hidden><span aria-hidden="true">⚠</span> A demo is running: saving is disabled until it ends.</div>
+
+    <div class="card">
+      <h2>Subscription quota</h2>
+      <div class="limit-row">
+        <label for="limit-mib">Limit</label>
+        <input id="limit-mib" type="number" min="0" step="any" value="50" inputmode="decimal">
+        <span>MiB</span>
+        <span class="equals">=</span>
+        <output id="limit-bytes" for="limit-mib">52,428,800 bytes</output>
+      </div>
+      <p class="hint">The quota left when the demo starts. iperf downloads at 20 Mbps, for 50 s by default.</p>
+    </div>
+
+    <div class="card">
+      <h2>Throttling rules</h2>
+      <p class="hint">Source: <code id="rules-source">—</code>. Only the set the demo session (internet, 1/010203) uses is shown; saving keeps every other rule as it is.</p>
+      <table class="rules" id="rules-table">
+        <thead>
+          <tr><th scope="col">Remaining %</th><th scope="col">UL</th><th scope="col">DL</th><th scope="col"><span class="visually-hidden">Delete</span></th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+      <button type="button" id="add-rule" class="secondary">+ Add a rule</button>
+      <p class="hint">When the remaining quota drops to a rule's percentage, its Session-AMBR applies. Write rates like <code>10 Mbps</code> or <code>500 Kbps</code>. A rule at 100% applies from the start of the session.</p>
+    </div>
+
+    <div class="card">
+      <h2>Check</h2>
+      <div id="check-status" class="check-status" aria-live="polite"></div>
+      <ul id="check-errors" class="issues issues-error"></ul>
+      <ul id="check-warnings" class="issues issues-warning"></ul>
+      <h3>Expected steps</h3>
+      <ol id="timeline" class="timeline"></ol>
+      <p class="hint">Times count from the start of iperf: each stretch of quota divided by min(20 Mbps, the DL rate in force).</p>
+    </div>
+
+    <div class="actions">
+      <button type="button" id="save" class="primary">Save</button>
+      <span id="save-status" role="status"></span>
+    </div>
+
+    <div class="card" id="command-card" hidden>
+      <h2>Run the demo</h2>
+      <p class="hint">Run in a terminal, as a regular user:</p>
+      <div class="command-row">
+        <pre id="command"></pre>
+        <button type="button" id="copy" class="secondary">Copy</button>
+      </div>
+      <p class="hint"><code>LIMIT_BYTES</code> is written to the database only with <code>SEED_FIXTURE=1</code>; without it, demo.sh only checks that the source subscriber's limit equals it.</p>
+      <p class="hint">To keep the traffic running, put <code>TRAFFIC_SECONDS=0</code> before the command: after the last step, demo.sh prints a <code>touch …/stop</code> line, and running it stops the traffic and finishes the run. A number of seconds works too, such as <code>TRAFFIC_SECONDS=300</code>.</p>
+    </div>
+  </section>
+
+  <section id="page-live" role="tabpanel" aria-labelledby="tab-live" hidden>
+    <div class="run-head">
+      <span id="run-status" class="badge">—</span>
+      <code id="run-name"></code>
+      <span id="rules-live" class="hint"></span>
+    </div>
+    <div id="no-run" class="empty">No demo is running</div>
+    <div id="live-body" hidden>
+      <div class="card">
+        <h2>Remaining quota</h2>
+        <div class="quota-numbers">
+          <span class="quota-value" id="quota-remaining">—</span>
+          <span class="hint" id="quota-limit"></span>
+        </div>
+        <div class="meter" id="quota-meter" role="meter" aria-label="Remaining quota" aria-valuemin="0">
+          <div class="meter-fill" id="quota-fill"></div>
+        </div>
+        <div class="meter-marks" id="quota-marks"></div>
+        <p class="hint" id="quota-note"></p>
+      </div>
+
+      <div class="card">
+        <h2>Session-AMBR side by side (kbps)</h2>
+        <table class="ambr" id="ambr">
+          <thead>
+            <tr><th scope="col"></th><th scope="col">PCF decision</th><th scope="col">UPF QER</th><th scope="col">gNB</th><th scope="col">UE</th><th scope="col">State</th></tr>
+          </thead>
+          <tbody>
+            <tr data-dir="ul"><th scope="row">UL</th><td data-col="pcf"></td><td data-col="qer"></td><td data-col="gnb"></td><td data-col="ue"></td><td data-col="state"></td></tr>
+            <tr data-dir="dl"><th scope="row">DL</th><td data-col="pcf"></td><td data-col="qer"></td><td data-col="gnb"></td><td data-col="ue"></td><td data-col="state"></td></tr>
+          </tbody>
+        </table>
+        <p class="hint">PCF: its latest throttling decision. UPF QER: the Session-AMBR QER from <code>gtp5g-tunnel list qer</code>. gNB, UE: the last value applied in each one's log. Before the first throttling, only the UPF and the UE are compared.</p>
+      </div>
+
+      <div class="card">
+        <h2>UE downlink throughput (Mbps)</h2>
+        <div class="chart" id="chart"></div>
+        <p class="hint">The UE's IP-layer traffic (received on ueTun0), about 2% above iperf's application-layer figure. Vertical lines mark when the SMF updated the UPF's rate limit (QER).</p>
+        <details class="table-view">
+          <summary>Data table</summary>
+          <div class="table-scroll">
+            <table id="chart-table">
+              <thead><tr><th scope="col">Seconds</th><th scope="col">Mbps</th><th scope="col">Event</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </div>
+    <ul id="live-errors" class="issues issues-warning"></ul>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
