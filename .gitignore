@@ -47,6 +47,7 @@ log/
 # build
 bin/
 /measurements/console/umc-console
+/measurements/__pycache__/
 run.pid
 # release
 release/src

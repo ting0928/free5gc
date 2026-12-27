@@ -65,6 +65,8 @@ SEED_FIXTURE=1 bash demo.sh "$CORE_DIR" "$RAN_DIR" "$GTP5G_TUNNEL" "$SOURCE_NS" 
 
 4. 把輸出第一行 `Evidence:` 的目錄代入上面的 `verify-signalling.py` 與 `analyze.py`。`private/` 含訂閱資料、MongoDB 與憑證副本，不得上傳或打包分享。關閉 namespace 不會自動清除此目錄。
 
+兩支腳本以 `console/umc-console expect` 讀這次 run 的 `private/config/pcfcfg.yaml`，得出應出現的降速步驟，所以在 console 改過額度或規則後也能檢查。接收端區段依實際降速時間切分：變更後 3 秒起、下一次變更前 2 秒止。不足 3 個區間的區段會標示 not checked，不判失敗。`analyze.py` 另以 `policy.log` 記錄的起始額度減去監控 URR 總量，核對 UDR 的最後餘額。設定檔不在 run 目錄時，用 `--pcfcfg` 指定當次的 `pcfcfg.yaml`。session 不是 `internet`、`1/010203` 時，另加 `--dnn`、`--sst`、`--sd`。`evidence/` 內的紀錄沒有設定檔，仍以原本的 10、1 Mbps 兩階與固定區段檢查，輸出不變。
+
 ## 獨立驗證兩層限速
 
 `dual-flow.sh` 是拋棄式 guest 的 PID 1，不可在主機執行。`run-dual-flow.sh` 只編譯候選模組，再把它放入無磁碟 QEMU guest 的 initramfs。它不對主機執行 `insmod` 或 `rmmod`。需要相符的 kernel image、headers、`busybox`、`cpio`、`gtp5g-link`、`gtp5g-tunnel`、`qemu-system-x86_64`。guest 也使用 `ip`、`iperf3`、`jq`。

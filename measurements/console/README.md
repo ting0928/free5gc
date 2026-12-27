@@ -39,7 +39,9 @@ low 1000 1000
 The steps go to stdout; the PCF's "Read config" log line goes to stderr. The exit status is 1
 when the configuration is invalid, when the SMF cannot encode a rate, or when no rule changes the
 rate. demo.sh runs `expect` on its copy of `pcfcfg.yaml` when `measurements/console/umc-console`
-exists, and waits for each printed QER in turn.
+exists, and waits for each printed QER in turn. After the run, `verify-signalling.py` and
+`analyze.py` run `expect` on the same copy, `<run>/private/config/pcfcfg.yaml`, to check the run
+against the steps it should show.
 
 ## serve
 
